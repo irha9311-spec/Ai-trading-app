@@ -1,4 +1,4 @@
-pstreamlit
+streamlit
 google-genai
 pydantic
 yfinance
