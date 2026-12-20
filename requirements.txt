@@ -1,4 +1,5 @@
-streamlit
+pstreamlit
+google-genai
+pydantic
 yfinance
-Google-genai
 pandas
