@@ -14,7 +14,7 @@ from pydantic import BaseModel
 st.set_page_config(page_title="AI Trading Signal Analyzer", layout="wide")
 st.title("AI Trading Signal Analyzer")
 st.caption(
-    "موبائل کینڈل چارٹ + آٹو SMC مارکنگ (FVG, OB, Liquidity, Sweep, BOS/CHoCH) + AI سگنل"
+    "MT5 اسٹائل زوم و فوکس کینڈل چارٹ + کسٹم پرائس لائنز + آٹو SMC مارکنگ + AI سگنل"
 )
 
 
@@ -141,12 +141,11 @@ def detect_smc_engine(df: pd.DataFrame) -> dict:
     if len(df) < 12:
         return engine
 
-    recent = df.tail(70).reset_index(drop=True)
+    recent = df.tail(120).reset_index(drop=True)
     n = len(recent)
     price_scale = max(float(recent["close"].mean()), 1e-9)
     eq_tol = price_scale * 0.0008
 
-    # 1. Swing Highs / Swing Lows (fractal window = 2)
     for i in range(2, n - 2):
         h = float(recent.loc[i, "high"])
         l = float(recent.loc[i, "low"])
@@ -165,7 +164,6 @@ def detect_smc_engine(df: pd.DataFrame) -> dict:
         ):
             engine["swing_lows"].append({"idx": i, "price": l})
 
-    # 2. Equal Highs / Equal Lows (Liquidity Pools)
     shs = engine["swing_highs"]
     for i in range(len(shs)):
         for j in range(i + 1, len(shs)):
@@ -192,7 +190,6 @@ def detect_smc_engine(df: pd.DataFrame) -> dict:
                 )
                 break
 
-    # 3. Fair Value Gaps (3-candle imbalance)
     for i in range(2, n):
         prev2_h = float(recent.loc[i - 2, "high"])
         prev2_l = float(recent.loc[i - 2, "low"])
@@ -219,7 +216,6 @@ def detect_smc_engine(df: pd.DataFrame) -> dict:
                 }
             )
 
-    # 4. Order Blocks (Impulse candle سے پہلے آخری مخالف کینڈل)
     bodies = (recent["close"] - recent["open"]).abs()
     avg_body = float(bodies.tail(25).mean()) or 1e-9
     for i in range(1, n - 1):
@@ -247,7 +243,6 @@ def detect_smc_engine(df: pd.DataFrame) -> dict:
                 }
             )
 
-    # 5. Liquidity Sweeps (وِک سے ہائی/لو توڑ کر کلوز اندر)
     for i in range(3, n):
         c_h = float(recent.loc[i, "high"])
         c_l = float(recent.loc[i, "low"])
@@ -267,7 +262,6 @@ def detect_smc_engine(df: pd.DataFrame) -> dict:
                     {"type": "SELL-SIDE SWEEP", "idx": i, "price": c_l, "dir": "up"}
                 )
 
-    # 6. Market Structure Breaks (BOS / CHoCH)
     trend = "range"
     last_sh = shs[-2]["price"] if len(shs) >= 2 else None
     last_sl = sls[-2]["price"] if len(sls) >= 2 else None
@@ -494,22 +488,28 @@ def fetch_market_data(kind: str, code: str, timeframe: str) -> tuple[pd.DataFram
     raise ValueError("نامعلوم مارکیٹ قسم۔")
 
 
-def render_smc_mobile_chart(
+def render_mt5_zoom_chart(
     df: pd.DataFrame,
     smc: dict,
     signal_obj,
     display_name: str,
     timeframe: str,
     layers: dict,
+    focus_candles: int,
+    custom_lines: list[dict],
+    zoom_factor: float,
 ):
     if len(df) <= 1:
         st.info("اس جوڑے کے لیے صرف اسپاٹ ریٹ دستیاب ہے، کینڈل چارٹ نہیں۔")
         return
 
-    window_size = 70
-    offset = max(0, len(df) - window_size)
-    view_df = df.tail(window_size).reset_index(drop=True)
+    total_df = df.tail(120).reset_index(drop=True)
+    n_total = len(total_df)
+    window_size = max(12, min(n_total, int(focus_candles)))
+    offset = max(0, n_total - window_size)
+    view_df = total_df.iloc[offset:].reset_index(drop=True)
     n = len(view_df)
+
     x_idx = list(range(n))
     x_labels = view_df["time"].dt.strftime("%H:%M").tolist()
 
@@ -537,17 +537,17 @@ def render_smc_mobile_chart(
                 high=view_df["high"],
                 low=view_df["low"],
                 close=view_df["close"],
+                text=x_labels,
                 increasing_line_color="#22b573",
                 decreasing_line_color="#e5484d",
                 increasing_fillcolor="#22b573",
                 decreasing_fillcolor="#e5484d",
-                whiskerwidth=0.22,
+                whiskerwidth=0.25,
                 showlegend=False,
             )
         ]
     )
 
-    # FVG باکسز
     if layers.get("fvg", True):
         for fvg in smc.get("fvgs", []):
             x0 = max(0, fvg["x0"] - offset)
@@ -573,7 +573,6 @@ def render_smc_mobile_chart(
                 font=dict(size=9, color="#6ee7b7" if is_bull else "#fca5a5"),
             )
 
-    # Order Block باکسز
     if layers.get("ob", True):
         for ob in smc.get("order_blocks", []):
             x0 = max(0, ob["x0"] - offset)
@@ -600,7 +599,6 @@ def render_smc_mobile_chart(
                 font=dict(size=9, color="#7dd3fc" if is_bull else "#fdba74"),
             )
 
-    # Liquidity (EQH / EQL)
     if layers.get("liq", True):
         for eq in smc.get("eq_highs", []):
             x0 = max(0, eq["x0"] - offset)
@@ -641,17 +639,15 @@ def render_smc_mobile_chart(
                 font=dict(size=9, color="#c4b5fd"),
             )
 
-    # Liquidity Sweeps
     if layers.get("sweep", True) and smc.get("sweeps"):
         sw_x = [max(0, s["idx"] - offset) for s in smc["sweeps"]]
         sw_y = [s["price"] for s in smc["sweeps"]]
-        sw_txt = ["SWEEP" for _ in smc["sweeps"]]
         fig.add_trace(
             go.Scatter(
                 x=sw_x,
                 y=sw_y,
                 mode="markers+text",
-                text=sw_txt,
+                text=["SWEEP" for _ in smc["sweeps"]],
                 textposition="top center",
                 textfont=dict(size=9, color="#facc15"),
                 marker=dict(symbol="diamond", size=7, color="#facc15"),
@@ -659,7 +655,6 @@ def render_smc_mobile_chart(
             )
         )
 
-    # BOS / CHoCH
     if layers.get("bos", True):
         for br in smc.get("structure_breaks", []):
             bx = max(0, br["idx"] - offset)
@@ -682,7 +677,6 @@ def render_smc_mobile_chart(
                 font=dict(size=9, color="#6ee7b7" if is_up else "#fca5a5"),
             )
 
-    # Entry / SL / TP
     if layers.get("levels", True) and signal_obj is not None:
         for label, val, col in [
             ("ENTRY", parse_price(signal_obj.entry_price), "#38bdf8"),
@@ -698,6 +692,20 @@ def render_smc_mobile_chart(
                     annotation_text=label,
                     annotation_position="top left",
                 )
+
+    # یوزر کی لگائی ہوئی ٹک مارک / پرائس لائنز
+    for line_item in custom_lines:
+        p = line_item["price"]
+        lbl = line_item.get("label") or f"{p:.3f}"
+        col = line_item.get("color", "#f59e0b")
+        fig.add_hline(
+            y=p,
+            line_dash="solid",
+            line_width=1.6,
+            line_color=col,
+            annotation_text=lbl,
+            annotation_position="right",
+        )
 
     # موجودہ قیمت کی لکیر + بیج
     fig.add_hline(y=last_close, line_dash="dot", line_width=1, line_color=price_color)
@@ -715,18 +723,25 @@ def render_smc_mobile_chart(
         borderpad=3,
     )
 
+    # عمودی زوم (فوکس) رینج
+    y_min = float(view_df["low"].min())
+    y_max = float(view_df["high"].max())
+    y_mid = (y_min + y_max) / 2
+    y_half = max(((y_max - y_min) / 2) * zoom_factor, 1e-6)
+
     tick_step = max(1, n // 5)
     tick_vals = x_idx[::tick_step]
     tick_text = [x_labels[i] for i in tick_vals]
 
     fig.update_layout(
         xaxis_rangeslider_visible=False,
-        height=640,
+        dragmode="pan",
+        height=660,
         paper_bgcolor="#111318",
         plot_bgcolor="#111318",
-        margin=dict(l=4, r=78, t=10, b=34),
+        margin=dict(l=4, r=82, t=10, b=34),
         showlegend=False,
-        hovermode=False,
+        hovermode="closest",
     )
     fig.update_xaxes(
         tickmode="array",
@@ -735,17 +750,36 @@ def render_smc_mobile_chart(
         showgrid=True,
         gridcolor="rgba(255,255,255,0.06)",
         tickfont=dict(color="#94a3b8", size=11),
-        fixedrange=True,
+        showspikes=True,
+        spikemode="across",
+        spikesnap="cursor",
+        spikecolor="rgba(255,255,255,0.28)",
+        spikethickness=1,
+        fixedrange=False,
     )
     fig.update_yaxes(
         side="right",
+        range=[y_mid - y_half, y_mid + y_half],
         showgrid=True,
         gridcolor="rgba(255,255,255,0.06)",
         tickfont=dict(color="#cbd5e1", size=11),
-        fixedrange=True,
+        showspikes=True,
+        spikemode="across",
+        spikesnap="cursor",
+        spikecolor="rgba(255,255,255,0.28)",
+        spikethickness=1,
+        fixedrange=False,
     )
 
-    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+    st.plotly_chart(
+        fig,
+        use_container_width=True,
+        config={
+            "displayModeBar": True,
+            "scrollZoom": True,
+            "modeBarButtonsToRemove": ["lasso2d", "select2d"],
+        },
+    )
 
 
 def render_signal_banner(signal: TradeSignal):
@@ -807,8 +841,9 @@ if not api_key:
     st.stop()
 
 client = genai.Client(api_key=api_key)
+st.session_state.setdefault("custom_lines", [])
 
-tab_live, tab_chart = st.tabs(["📡 آٹو SMC کینڈل چارٹ", "🖼️ چارٹ امیج اینالائزر"])
+tab_live, tab_chart = st.tabs(["📡 MT5 زوم SMC چارٹ", "🖼️ چارٹ امیج اینالائزر"])
 
 with tab_live:
     col_coin, col_tf, col_custom = st.columns([2, 1, 2])
@@ -856,6 +891,35 @@ with tab_live:
         st.error(f"ڈیٹا لوڈ نہیں ہو سکا: {e}")
         st.stop()
 
+    last_close_val = float(df.iloc[-1]["close"])
+
+    # MT5 جیسا زوم، فوکس اور پرائس لائن کنٹرول
+    z1, z2 = st.columns([2, 2])
+    focus_candles = z1.slider("کینڈل فوکس (تعداد)", min_value=15, max_value=100, value=32, step=1)
+    zoom_factor = z2.slider("عمودی زوم (اپ/ڈاؤن)", min_value=0.35, max_value=2.0, value=0.85, step=0.05)
+
+    p1, p2, p3, p4 = st.columns([2, 2, 1, 1])
+    line_price_input = p1.number_input(
+        "ٹک / پرائس لائن قیمت",
+        value=float(f"{last_close_val:.3f}"),
+        step=0.1,
+        format="%.3f",
+    )
+    line_label_input = p2.text_input("لیبل (اختیاری)", placeholder="مثال: Mark / Key")
+    if p3.button("لائن لگائیں"):
+        st.session_state["custom_lines"].append(
+            {
+                "price": float(line_price_input),
+                "label": line_label_input.strip() or f"Mark {line_price_input:.3f}",
+                "color": "#f59e0b",
+            }
+        )
+        st.rerun()
+    if p4.button("لائن ہٹائیں"):
+        if st.session_state["custom_lines"]:
+            st.session_state["custom_lines"].pop()
+            st.rerun()
+
     smc = detect_smc_engine(df)
     last_row = df.iloc[-1]
     candle_bucket = str(last_row["time"])
@@ -892,7 +956,17 @@ with tab_live:
     if signal_obj is not None:
         render_signal_banner(signal_obj)
 
-    render_smc_mobile_chart(df, smc, signal_obj, display_name, timeframe, layers)
+    render_mt5_zoom_chart(
+        df,
+        smc,
+        signal_obj,
+        display_name,
+        timeframe,
+        layers,
+        focus_candles,
+        st.session_state["custom_lines"],
+        zoom_factor,
+    )
 
     if manual_refresh:
         st.rerun()
