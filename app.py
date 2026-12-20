@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 st.set_page_config(page_title="AI Trading Signal Analyzer", layout="wide")
 st.title("AI Trading Signal Analyzer")
-st.caption("صاف کینڈل اسٹک چارٹ + آٹو SMC سگنل + چارٹ امیج اینالائزر")
+st.caption("موبائل اسٹائل صاف کینڈل چارٹ + آٹو SMC سگنل + چارٹ امیج اینالائزر")
 
 
 class TradeSignal(BaseModel):
@@ -158,7 +158,7 @@ def detect_smc_zones(df: pd.DataFrame) -> dict:
                     "type": "Bullish FVG",
                     "top": float(curr["low"]),
                     "bottom": float(prev2["high"]),
-                    "time": curr["time"],
+                    "idx": i,
                 }
             )
         elif curr["high"] < prev2["low"]:
@@ -167,7 +167,7 @@ def detect_smc_zones(df: pd.DataFrame) -> dict:
                     "type": "Bearish FVG",
                     "top": float(prev2["low"]),
                     "bottom": float(curr["high"]),
-                    "time": curr["time"],
+                    "idx": i,
                 }
             )
 
@@ -182,7 +182,7 @@ def detect_smc_zones(df: pd.DataFrame) -> dict:
                     "type": "Bullish OB",
                     "top": float(prev_c["high"]),
                     "bottom": float(prev_c["low"]),
-                    "time": prev_c["time"],
+                    "idx": i,
                 }
             )
         elif next_c["close"] < next_c["open"] and body > avg_body * 1.5 and prev_c["close"] > prev_c["open"]:
@@ -191,7 +191,7 @@ def detect_smc_zones(df: pd.DataFrame) -> dict:
                     "type": "Bearish OB",
                     "top": float(prev_c["high"]),
                     "bottom": float(prev_c["low"]),
-                    "time": prev_c["time"],
+                    "idx": i,
                 }
             )
 
@@ -391,7 +391,7 @@ def fetch_market_data(kind: str, code: str, timeframe: str) -> tuple[pd.DataFram
     raise ValueError("نامعلوم مارکیٹ قسم۔")
 
 
-def render_clean_chart(
+def render_mobile_candle_chart(
     df: pd.DataFrame,
     smc: dict,
     signal_obj,
@@ -403,107 +403,128 @@ def render_clean_chart(
         st.info("اس جوڑے کے لیے صرف اسپاٹ ریٹ دستیاب ہے، کینڈل چارٹ نہیں۔")
         return
 
-    view_df = df.tail(35).copy()
-    last_row = view_df.iloc[-1]
-    last_t = view_df["time"].iloc[-1]
-    last_close = float(last_row["close"])
-    close_color = "#26a69a" if last_close >= float(last_row["open"]) else "#ef5350"
+    view_df = df.tail(28).reset_index(drop=True)
+    x_idx = list(range(len(view_df)))
+    x_labels = view_df["time"].dt.strftime("%H:%M").tolist()
 
-    st.caption(
-        f"{timeframe} · {display_name}  |  "
-        f"O {last_row['open']:.3f}  H {last_row['high']:.3f}  "
-        f"L {last_row['low']:.3f}  C {last_close:.3f}"
+    last_row = view_df.iloc[-1]
+    last_close = float(last_row["close"])
+    is_bull_last = last_close >= float(last_row["open"])
+    price_color = "#22b573" if is_bull_last else "#e5484d"
+
+    st.markdown(
+        f"<div style='font-family:monospace;font-size:13px;color:#cbd5e1;margin-bottom:6px;'>"
+        f"<b>{display_name}</b> · {timeframe} &nbsp; "
+        f"O <span style='color:#f8fafc'>{last_row['open']:.3f}</span> "
+        f"H <span style='color:#f8fafc'>{last_row['high']:.3f}</span> "
+        f"L <span style='color:#f8fafc'>{last_row['low']:.3f}</span> "
+        f"C <span style='color:{price_color}'>{last_close:.3f}</span>"
+        f"</div>",
+        unsafe_allow_html=True,
     )
 
     fig = go.Figure(
         data=[
             go.Candlestick(
-                x=view_df["time"],
+                x=x_idx,
                 open=view_df["open"],
                 high=view_df["high"],
                 low=view_df["low"],
                 close=view_df["close"],
-                name=display_name,
-                increasing_line_color="#26a69a",
-                decreasing_line_color="#ef5350",
-                increasing_fillcolor="#26a69a",
-                decreasing_fillcolor="#ef5350",
-                whiskerwidth=0.25,
+                increasing_line_color="#22b573",
+                decreasing_line_color="#e5484d",
+                increasing_fillcolor="#22b573",
+                decreasing_fillcolor="#e5484d",
+                whiskerwidth=0.2,
                 showlegend=False,
             )
         ]
     )
 
-    # موجودہ قیمت کی ہلکی لکیر (تصویر جیسا صاف انداز)
+    # موجودہ قیمت کی لکیر
     fig.add_hline(
         y=last_close,
         line_dash="dot",
         line_width=1,
-        line_color=close_color,
+        line_color=price_color,
     )
 
     if show_smc_overlay:
+        last_x = len(view_df) - 1
         for fvg in smc.get("fvgs", []):
             is_bull = "Bullish" in fvg["type"]
             fig.add_shape(
                 type="rect",
-                x0=fvg["time"],
-                x1=last_t,
+                x0=max(0, last_x - 10),
+                x1=last_x,
                 y0=fvg["bottom"],
                 y1=fvg["top"],
-                fillcolor="rgba(38, 166, 154, 0.14)" if is_bull else "rgba(239, 83, 80, 0.14)",
+                fillcolor="rgba(34, 181, 115, 0.16)" if is_bull else "rgba(229, 72, 77, 0.16)",
                 line=dict(width=0),
-            )
-
-        for ob in smc.get("order_blocks", []):
-            is_bull = "Bullish" in ob["type"]
-            fig.add_shape(
-                type="rect",
-                x0=ob["time"],
-                x1=last_t,
-                y0=ob["bottom"],
-                y1=ob["top"],
-                fillcolor="rgba(0, 212, 255, 0.08)" if is_bull else "rgba(255, 112, 67, 0.08)",
-                line=dict(width=1, dash="dot", color="#26a69a" if is_bull else "#ef5350"),
             )
 
         if signal_obj is not None:
             for label, val, col in [
-                ("ENTRY", parse_price(signal_obj.entry_price), "#00e5ff"),
-                ("SL", parse_price(signal_obj.stop_loss), "#ff1744"),
-                ("TP", parse_price(signal_obj.take_profit), "#00e676"),
+                ("ENTRY", parse_price(signal_obj.entry_price), "#38bdf8"),
+                ("SL", parse_price(signal_obj.stop_loss), "#fb7185"),
+                ("TP", parse_price(signal_obj.take_profit), "#4ade80"),
             ]:
                 if val is not None:
                     fig.add_hline(
                         y=val,
                         line_dash="dash",
-                        line_width=1.3,
+                        line_width=1.2,
                         line_color=col,
-                        annotation_text=f"{label} {val}",
-                        annotation_position="right",
+                        annotation_text=label,
+                        annotation_position="top left",
                     )
+
+    # دائیں طرف موجودہ قیمت کا بیج[span_2](start_span)[span_2](end_span)
+    fig.add_annotation(
+        x=len(view_df) - 1,
+        y=last_close,
+        xref="x",
+        yref="y",
+        text=f"{last_close:.3f}",
+        xanchor="left",
+        xshift=6,
+        showarrow=False,
+        bgcolor=price_color,
+        font=dict(color="#ffffff", size=11),
+        borderpad=3,
+    )
+
+    tick_step = max(1, len(view_df) // 4)
+    tick_vals = x_idx[::tick_step]
+    tick_text = [x_labels[i] for i in tick_vals]
 
     fig.update_layout(
         xaxis_rangeslider_visible=False,
-        height=560,
-        template="plotly_dark",
-        paper_bgcolor="#0f131a",
-        plot_bgcolor="#0f131a",
-        hovermode="x",
-        margin=dict(l=6, r=72, t=12, b=28),
+        height=620,
+        paper_bgcolor="#111318",
+        plot_bgcolor="#111318",
+        margin=dict(l=4, r=76, t=8, b=34),
         showlegend=False,
+        hovermode=False,
     )
     fig.update_xaxes(
+        tickmode="array",
+        tickvals=tick_vals,
+        ticktext=tick_text,
         showgrid=True,
         gridcolor="rgba(255,255,255,0.06)",
-        tickformat="%H:%M",
+        tickfont=dict(color="#94a3b8", size=11),
+        fixedrange=True,
     )
     fig.update_yaxes(
+        side="right",
         showgrid=True,
         gridcolor="rgba(255,255,255,0.06)",
-        side="right",
+        tickfont=dict(color="#cbd5e1", size=11),
+        fixedrange=True,
     )
-    st.plotly_chart(fig, use_container_width=True)
+
+    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
 
 
 def render_signal_banner(signal: TradeSignal):
@@ -595,7 +616,7 @@ with tab_live:
 
     c_auto, c_overlay, c_refresh, c_reai = st.columns([2, 2, 1, 1])
     auto_refresh = c_auto.toggle("آٹو اپ ڈیٹ (30s)", value=False)
-    show_smc_overlay = c_overlay.toggle("SMC اوورلے دکھائیں", value=False)
+    show_smc_overlay = c_overlay.toggle("SMC اوورلے", value=False)
     manual_refresh = c_refresh.button("ریفریش")
     force_ai = c_reai.button("دوبارہ AI", type="primary")
 
@@ -640,7 +661,7 @@ with tab_live:
     if signal_obj is not None:
         render_signal_banner(signal_obj)
 
-    render_clean_chart(
+    render_mobile_candle_chart(
         df,
         smc,
         signal_obj,
