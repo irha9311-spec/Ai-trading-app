@@ -9,14 +9,11 @@ import requests
 import streamlit as st
 from google import genai
 from google.genai import errors, types
-from plotly.subplots import make_subplots
 from pydantic import BaseModel
 
 st.set_page_config(page_title="AI Trading Signal Analyzer", layout="wide")
 st.title("AI Trading Signal Analyzer")
-st.caption(
-    "TradingView اسٹائل SMC چارٹ (FVG, Order Blocks, Liquidity, Volume) + آٹو تجزیہ + امیج اینالائزر"
-)
+st.caption("صاف کینڈل اسٹک چارٹ + آٹو SMC سگنل + چارٹ امیج اینالائزر")
 
 
 class TradeSignal(BaseModel):
@@ -152,7 +149,6 @@ def detect_smc_zones(df: pd.DataFrame) -> dict:
         else:
             zones["structure"] = "Consolidation / Liquidity Build"
 
-    # Fair Value Gaps (3-candle imbalance)
     for i in range(2, len(recent)):
         prev2 = recent.iloc[i - 2]
         curr = recent.iloc[i]
@@ -175,7 +171,6 @@ def detect_smc_zones(df: pd.DataFrame) -> dict:
                 }
             )
 
-    # Order Blocks
     avg_body = (recent["close"] - recent["open"]).abs().tail(20).mean() or 1e-9
     for i in range(1, len(recent) - 1):
         prev_c = recent.iloc[i]
@@ -200,8 +195,8 @@ def detect_smc_zones(df: pd.DataFrame) -> dict:
                 }
             )
 
-    zones["fvgs"] = zones["fvgs"][-4:]
-    zones["order_blocks"] = zones["order_blocks"][-4:]
+    zones["fvgs"] = zones["fvgs"][-3:]
+    zones["order_blocks"] = zones["order_blocks"][-3:]
     return zones
 
 
@@ -396,162 +391,118 @@ def fetch_market_data(kind: str, code: str, timeframe: str) -> tuple[pd.DataFram
     raise ValueError("نامعلوم مارکیٹ قسم۔")
 
 
-def render_tv_style_chart(df: pd.DataFrame, smc: dict, signal_obj, title: str):
+def render_clean_chart(
+    df: pd.DataFrame,
+    smc: dict,
+    signal_obj,
+    display_name: str,
+    timeframe: str,
+    show_smc_overlay: bool,
+):
     if len(df) <= 1:
         st.info("اس جوڑے کے لیے صرف اسپاٹ ریٹ دستیاب ہے، کینڈل چارٹ نہیں۔")
         return
 
-    fig = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.04,
-        row_heights=[0.78, 0.22],
+    view_df = df.tail(35).copy()
+    last_row = view_df.iloc[-1]
+    last_t = view_df["time"].iloc[-1]
+    last_close = float(last_row["close"])
+    close_color = "#26a69a" if last_close >= float(last_row["open"]) else "#ef5350"
+
+    st.caption(
+        f"{timeframe} · {display_name}  |  "
+        f"O {last_row['open']:.3f}  H {last_row['high']:.3f}  "
+        f"L {last_row['low']:.3f}  C {last_close:.3f}"
     )
 
-    fig.add_trace(
-        go.Candlestick(
-            x=df["time"],
-            open=df["open"],
-            high=df["high"],
-            low=df["low"],
-            close=df["close"],
-            name="Price",
-            increasing_line_color="#26a69a",
-            decreasing_line_color="#ef5350",
-            increasing_fillcolor="#26a69a",
-            decreasing_fillcolor="#ef5350",
-        ),
-        row=1,
-        col=1,
+    fig = go.Figure(
+        data=[
+            go.Candlestick(
+                x=view_df["time"],
+                open=view_df["open"],
+                high=view_df["high"],
+                low=view_df["low"],
+                close=view_df["close"],
+                name=display_name,
+                increasing_line_color="#26a69a",
+                decreasing_line_color="#ef5350",
+                increasing_fillcolor="#26a69a",
+                decreasing_fillcolor="#ef5350",
+                whiskerwidth=0.25,
+                showlegend=False,
+            )
+        ]
     )
 
-    fig.add_trace(
-        go.Scatter(
-            x=df["time"],
-            y=df["ema_20"],
-            mode="lines",
-            name="EMA 20",
-            line=dict(width=1.4, color="#f5b041"),
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=df["time"],
-            y=df["ema_50"],
-            mode="lines",
-            name="EMA 50",
-            line=dict(width=1.4, color="#5dade2"),
-        ),
-        row=1,
-        col=1,
+    # موجودہ قیمت کی ہلکی لکیر (تصویر جیسا صاف انداز)
+    fig.add_hline(
+        y=last_close,
+        line_dash="dot",
+        line_width=1,
+        line_color=close_color,
     )
 
-    last_t = df["time"].iloc[-1]
+    if show_smc_overlay:
+        for fvg in smc.get("fvgs", []):
+            is_bull = "Bullish" in fvg["type"]
+            fig.add_shape(
+                type="rect",
+                x0=fvg["time"],
+                x1=last_t,
+                y0=fvg["bottom"],
+                y1=fvg["top"],
+                fillcolor="rgba(38, 166, 154, 0.14)" if is_bull else "rgba(239, 83, 80, 0.14)",
+                line=dict(width=0),
+            )
 
-    # FVG باکسز (صاف، بغیر بڑے متن کے)
-    for fvg in smc.get("fvgs", []):
-        is_bull = "Bullish" in fvg["type"]
-        fig.add_shape(
-            type="rect",
-            x0=fvg["time"],
-            x1=last_t,
-            y0=fvg["bottom"],
-            y1=fvg["top"],
-            fillcolor="rgba(38, 166, 154, 0.20)" if is_bull else "rgba(239, 83, 80, 0.20)",
-            line=dict(width=0),
-            row=1,
-            col=1,
-        )
+        for ob in smc.get("order_blocks", []):
+            is_bull = "Bullish" in ob["type"]
+            fig.add_shape(
+                type="rect",
+                x0=ob["time"],
+                x1=last_t,
+                y0=ob["bottom"],
+                y1=ob["top"],
+                fillcolor="rgba(0, 212, 255, 0.08)" if is_bull else "rgba(255, 112, 67, 0.08)",
+                line=dict(width=1, dash="dot", color="#26a69a" if is_bull else "#ef5350"),
+            )
 
-    # Order Block باکسز
-    for ob in smc.get("order_blocks", []):
-        is_bull = "Bullish" in ob["type"]
-        fig.add_shape(
-            type="rect",
-            x0=ob["time"],
-            x1=last_t,
-            y0=ob["bottom"],
-            y1=ob["top"],
-            fillcolor="rgba(0, 212, 255, 0.10)" if is_bull else "rgba(255, 112, 67, 0.12)",
-            line=dict(
-                width=1,
-                dash="dot",
-                color="#26a69a" if is_bull else "#ef5350",
-            ),
-            row=1,
-            col=1,
-        )
-
-    # Liquidity (Swing High / Low)
-    if smc.get("swing_high") is not None:
-        fig.add_hline(
-            y=smc["swing_high"],
-            line_dash="dash",
-            line_width=1,
-            line_color="rgba(255,255,255,0.35)",
-            annotation_text="LIQ High",
-            annotation_position="top left",
-            row=1,
-            col=1,
-        )
-    if smc.get("swing_low") is not None:
-        fig.add_hline(
-            y=smc["swing_low"],
-            line_dash="dash",
-            line_width=1,
-            line_color="rgba(255,255,255,0.35)",
-            annotation_text="LIQ Low",
-            annotation_position="bottom left",
-            row=1,
-            col=1,
-        )
-
-    # Entry / SL / TP لکیریں
-    if signal_obj is not None:
-        for label, val, col in [
-            ("ENTRY", parse_price(signal_obj.entry_price), "#00e5ff"),
-            ("SL", parse_price(signal_obj.stop_loss), "#ff1744"),
-            ("TP", parse_price(signal_obj.take_profit), "#00e676"),
-        ]:
-            if val is not None:
-                fig.add_hline(
-                    y=val,
-                    line_dash="solid",
-                    line_width=1.5,
-                    line_color=col,
-                    annotation_text=f"{label} {val}",
-                    annotation_position="right",
-                    row=1,
-                    col=1,
-                )
-
-    # Volume بارز
-    vol_colors = [
-        "rgba(38, 166, 154, 0.7)" if c >= o else "rgba(239, 83, 80, 0.7)"
-        for o, c in zip(df["open"], df["close"])
-    ]
-    fig.add_trace(
-        go.Bar(x=df["time"], y=df["volume"], name="Volume", marker_color=vol_colors),
-        row=2,
-        col=1,
-    )
+        if signal_obj is not None:
+            for label, val, col in [
+                ("ENTRY", parse_price(signal_obj.entry_price), "#00e5ff"),
+                ("SL", parse_price(signal_obj.stop_loss), "#ff1744"),
+                ("TP", parse_price(signal_obj.take_profit), "#00e676"),
+            ]:
+                if val is not None:
+                    fig.add_hline(
+                        y=val,
+                        line_dash="dash",
+                        line_width=1.3,
+                        line_color=col,
+                        annotation_text=f"{label} {val}",
+                        annotation_position="right",
+                    )
 
     fig.update_layout(
-        title=title,
         xaxis_rangeslider_visible=False,
-        height=620,
+        height=560,
         template="plotly_dark",
-        paper_bgcolor="#131722",
-        plot_bgcolor="#131722",
-        hovermode="x unified",
-        margin=dict(l=10, r=60, t=45, b=20),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        paper_bgcolor="#0f131a",
+        plot_bgcolor="#0f131a",
+        hovermode="x",
+        margin=dict(l=6, r=72, t=12, b=28),
+        showlegend=False,
     )
-    fig.update_xaxes(showgrid=True, gridcolor="#1f2937")
-    fig.update_yaxes(showgrid=True, gridcolor="#1f2937", side="right")
+    fig.update_xaxes(
+        showgrid=True,
+        gridcolor="rgba(255,255,255,0.06)",
+        tickformat="%H:%M",
+    )
+    fig.update_yaxes(
+        showgrid=True,
+        gridcolor="rgba(255,255,255,0.06)",
+        side="right",
+    )
     st.plotly_chart(fig, use_container_width=True)
 
 
@@ -615,7 +566,7 @@ if not api_key:
 
 client = genai.Client(api_key=api_key)
 
-tab_live, tab_chart = st.tabs(["📡 TradingView اسٹائل SMC چارٹ", "🖼️ چارٹ امیج اینالائزر"])
+tab_live, tab_chart = st.tabs(["📡 صاف کینڈل چارٹ و سگنل", "🖼️ چارٹ امیج اینالائزر"])
 
 with tab_live:
     col_coin, col_tf, col_custom = st.columns([2, 1, 2])
@@ -642,10 +593,11 @@ with tab_live:
         kind, code = MARKET_ASSETS[selected_label]
         display_name = selected_label
 
-    c_auto, c_refresh, c_reai = st.columns([2, 1, 1])
-    auto_refresh = c_auto.toggle("چارٹ آٹو اپ ڈیٹ (ہر 30 سیکنڈ)", value=False)
-    manual_refresh = c_refresh.button("چارٹ ریفریش")
-    force_ai = c_reai.button("دوبارہ AI تجزیہ", type="primary")
+    c_auto, c_overlay, c_refresh, c_reai = st.columns([2, 2, 1, 1])
+    auto_refresh = c_auto.toggle("آٹو اپ ڈیٹ (30s)", value=False)
+    show_smc_overlay = c_overlay.toggle("SMC اوورلے دکھائیں", value=False)
+    manual_refresh = c_refresh.button("ریفریش")
+    force_ai = c_reai.button("دوبارہ AI", type="primary")
 
     try:
         df, source_name = fetch_market_data(kind, code, timeframe)
@@ -655,13 +607,6 @@ with tab_live:
 
     smc = detect_smc_zones(df)
     last_row = df.iloc[-1]
-    prev_row = df.iloc[-2] if len(df) > 1 else last_row
-    change_pct = (
-        ((last_row["close"] - prev_row["close"]) / prev_row["close"]) * 100
-        if prev_row["close"] != 0
-        else 0.0
-    )
-
     candle_bucket = str(last_row["time"])
     analysis_key = f"{kind}:{code}:{timeframe}:{candle_bucket}"
     if force_ai:
@@ -690,23 +635,18 @@ with tab_live:
             signal_dict = cached_ai_analysis(analysis_key, api_key, prompt_text)
             signal_obj = TradeSignal.model_validate(signal_dict)
     except Exception:
-        st.warning("AI سگنل عارضی طور پر دستیاب نہیں ہے؛ چارٹ اور SMC زونز نیچے موجود ہیں۔")
+        st.warning("AI سگنل عارضی طور پر دستیاب نہیں ہے؛ چارٹ نیچے موجود ہے۔")
 
     if signal_obj is not None:
         render_signal_banner(signal_obj)
 
-    st.caption(f"ڈیٹا سورس: {source_name}")
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric(f"{display_name} قیمت", f"{last_row['close']:.6g}", f"{change_pct:+.2f}%")
-    m2.metric("RSI (14)", f"{last_row['rsi_14']:.2f}")
-    m3.metric("EMA 20", f"{last_row['ema_20']:.6g}")
-    m4.metric("EMA 50", f"{last_row['ema_50']:.6g}")
-
-    render_tv_style_chart(
+    render_clean_chart(
         df,
         smc,
         signal_obj,
-        f"{display_name} ({timeframe}) — {smc['structure']}",
+        display_name,
+        timeframe,
+        show_smc_overlay,
     )
 
     if manual_refresh:
