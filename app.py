@@ -14,15 +14,14 @@ from pydantic import BaseModel
 st.set_page_config(page_title="AI Trading Signal Analyzer", layout="wide")
 st.title("AI Trading Signal Analyzer")
 st.caption(
-    "MT5 ٹچ چارٹ + رسک مینجمنٹ (% Risk / Lot Size) + آٹو SMC مارکنگ + AI سگنل"
+    "3-TP رسک مینجمنٹ + MT5 زوم چارٹ + مکمل پرائس اسکیل + آٹو SMC مارکنگ + AI سگنل"
 )
 
-# موبائل پر پیج اسکرول کے بجائے چارٹ ٹچ/فنگر کنٹرول کو ترجیح دینے کے لیے CSS
 st.markdown(
     """
     <style>
     .stPlotlyChart, .js-plotly-plot, .plot-container, .svg-container {
-        touch-action: none !important;
+        touch-action: pan-x pan-y pinch-zoom !important;
         overscroll-behavior: contain !important;
     }
     </style>
@@ -35,6 +34,9 @@ class TradeSignal(BaseModel):
     decision: Literal["BUY", "SELL", "WAIT"]
     entry_price: str
     stop_loss: str
+    tp1: str
+    tp2: str
+    tp3: str
     take_profit: str
     risk_reward: str
     market_structure: str
@@ -93,6 +95,45 @@ def parse_price(value: str) -> float | None:
         return float(match.group(0))
     except ValueError:
         return None
+
+
+def price_decimals(price: float) -> int:
+    abs_p = abs(price)
+    if abs_p >= 500:
+        return 2
+    if abs_p >= 10:
+        return 3
+    if abs_p >= 1:
+        return 4
+    return 5
+
+
+def format_price(price: float) -> str:
+    return f"{price:.{price_decimals(price)}f}"
+
+
+def compute_three_tps(signal_obj: TradeSignal, last_close: float) -> tuple[float | None, float | None, float | None]:
+    entry = parse_price(signal_obj.entry_price) or last_close
+    sl = parse_price(signal_obj.stop_loss)
+
+    tp1 = parse_price(signal_obj.tp1)
+    tp2 = parse_price(signal_obj.tp2)
+    tp3 = parse_price(signal_obj.tp3) or parse_price(signal_obj.take_profit)
+
+    if sl is not None and entry != sl:
+        risk_dist = abs(entry - sl)
+        direction = 1.0 if signal_obj.decision == "BUY" else -1.0 if signal_obj.decision == "SELL" else (1.0 if entry > sl else -1.0)
+        if tp3 is None:
+            tp3 = entry + direction * risk_dist * 3.0
+        if tp2 is None:
+            tp2 = entry + (tp3 - entry) * (2.0 / 3.0)
+        if tp1 is None:
+            tp1 = entry + (tp3 - entry) * (1.0 / 3.0)
+    elif tp3 is not None and tp1 is None and tp2 is None:
+        tp1 = entry + (tp3 - entry) * (1.0 / 3.0)
+        tp2 = entry + (tp3 - entry) * (2.0 / 3.0)
+
+    return tp1, tp2, tp3
 
 
 def generate_with_fallback(client, contents, config=None):
@@ -502,11 +543,11 @@ def fetch_market_data(kind: str, code: str, timeframe: str) -> tuple[pd.DataFram
 
 
 def render_risk_manager(signal_obj, last_close: float, kind: str):
-    st.markdown("### رسک مینجمنٹ (Risk & Reward)")
+    st.markdown("### رسک مینجمنٹ (3-TP پارشل پرافٹ)")
     r1, r2, r3, r4 = st.columns(4)
     balance = r1.number_input("اکاؤنٹ بیلنس ($)", min_value=10.0, value=1000.0, step=50.0)
     risk_pct = r2.number_input("رسک % (Risk)", min_value=0.1, max_value=20.0, value=1.0, step=0.25)
-    target_rr = r3.number_input("ٹارگٹ R:R (مثلاً 2.0)", min_value=0.5, max_value=10.0, value=2.0, step=0.25)
+    target_rr = r3.number_input("فائنل ٹارگٹ R:R", min_value=0.5, max_value=10.0, value=3.0, step=0.25)
     contract_size = r4.number_input(
         "کانٹریکٹ / یونٹ سائز",
         min_value=1.0,
@@ -515,33 +556,48 @@ def render_risk_manager(signal_obj, last_close: float, kind: str):
     )
 
     risk_amount = balance * (risk_pct / 100.0)
-    reward_pct = risk_pct * target_rr
-    reward_amount = risk_amount * target_rr
-
     entry_val = parse_price(signal_obj.entry_price) if signal_obj else last_close
     sl_val = parse_price(signal_obj.stop_loss) if signal_obj else None
-    tp_val = parse_price(signal_obj.take_profit) if signal_obj else None
+
+    if signal_obj is not None:
+        tp1, tp2, tp3 = compute_three_tps(signal_obj, last_close)
+    else:
+        tp1 = tp2 = tp3 = None
 
     sl_dist = abs(entry_val - sl_val) if (entry_val is not None and sl_val is not None) else 0.0
-    tp_dist = abs(tp_val - entry_val) if (entry_val is not None and tp_val is not None) else 0.0
+    est_lots = (risk_amount / (sl_dist * contract_size)) if sl_dist > 0 else 0.0
 
-    if sl_dist > 0:
-        est_lots = risk_amount / (sl_dist * contract_size)
-        actual_rr = (tp_dist / sl_dist) if tp_dist > 0 else target_rr
-        actual_reward_pct = risk_pct * actual_rr
-        actual_reward_amt = risk_amount * actual_rr
-    else:
-        est_lots = 0.0
-        actual_rr = target_rr
-        actual_reward_pct = reward_pct
-        actual_reward_amt = reward_amount
+    # 3 حصوں میں تقسیم: 40% TP1، 35% TP2، 25% TP3
+    weights = (0.40, 0.35, 0.25)
+    tp_vals = [tp1, tp2, tp3]
+    tp_profits = []
+    for idx, tp_v in enumerate(tp_vals):
+        if tp_v is not None and sl_dist > 0 and entry_val is not None:
+            rr_i = abs(tp_v - entry_val) / sl_dist
+            tp_profits.append(risk_amount * weights[idx] * rr_i)
+        else:
+            rr_i = target_rr * ((idx + 1) / 3.0)
+            tp_profits.append(risk_amount * weights[idx] * rr_i)
 
-    k1, k2, k3, k4, k5 = st.columns(5)
+    total_profit = sum(tp_profits)
+    total_reward_pct = (total_profit / balance) * 100.0 if balance > 0 else 0.0
+
+    k1, k2, k3, k4 = st.columns(4)
     k1.metric("رسک (Risk)", f"-${risk_amount:.2f}", f"-{risk_pct:.2f}%")
-    k2.metric("ممکنہ منافع (TP)", f"+${actual_reward_amt:.2f}", f"+{actual_reward_pct:.2f}%")
-    k3.metric("R:R Ratio", f"1 : {actual_rr:.2f}")
-    k4.metric("SL فاصلہ", f"{sl_dist:.4g}" if sl_dist > 0 else "N/A")
-    k5.metric("اندازاً Lot / Units", f"{est_lots:.2f}" if est_lots > 0 else "N/A")
+    k2.metric("کل منافع (TP1+TP2+TP3)", f"+${total_profit:.2f}", f"+{total_reward_pct:.2f}%")
+    k3.metric("SL فاصلہ", f"{sl_dist:.4g}" if sl_dist > 0 else "N/A")
+    k4.metric("اندازاً Lot / Units", f"{est_lots:.2f}" if est_lots > 0 else "N/A")
+
+    t1, t2, t3 = st.columns(3)
+    t1.success(
+        f"**TP1 (40% کلوز):** {format_price(tp1) if tp1 is not None else 'N/A'}  |  +${tp_profits[0]:.2f}"
+    )
+    t2.info(
+        f"**TP2 (35% کلوز):** {format_price(tp2) if tp2 is not None else 'N/A'}  |  +${tp_profits[1]:.2f}"
+    )
+    t3.warning(
+        f"**TP3 فائنل (25% کلوز):** {format_price(tp3) if tp3 is not None else 'N/A'}  |  +${tp_profits[2]:.2f}"
+    )
 
 
 def render_mt5_touch_chart(
@@ -553,7 +609,8 @@ def render_mt5_touch_chart(
     layers: dict,
     focus_candles: int,
     custom_lines: list[dict],
-    zoom_factor: float,
+    zoom_factor: float | None,
+    chart_key: str,
 ):
     if len(df) <= 1:
         st.info("اس جوڑے کے لیے صرف اسپاٹ ریٹ دستیاب ہے، کینڈل چارٹ نہیں۔")
@@ -571,16 +628,17 @@ def render_mt5_touch_chart(
 
     last_row = view_df.iloc[-1]
     last_close = float(last_row["close"])
+    dec = price_decimals(last_close)
     is_bull_last = last_close >= float(last_row["open"])
     price_color = "#22b573" if is_bull_last else "#e5484d"
 
     st.markdown(
         f"<div style='font-family:monospace;font-size:13px;color:#cbd5e1;margin-bottom:6px;'>"
         f"<b>{display_name}</b> · {timeframe} &nbsp; "
-        f"O <span style='color:#f8fafc'>{last_row['open']:.3f}</span> "
-        f"H <span style='color:#f8fafc'>{last_row['high']:.3f}</span> "
-        f"L <span style='color:#f8fafc'>{last_row['low']:.3f}</span> "
-        f"C <span style='color:{price_color}'>{last_close:.3f}</span>"
+        f"O <span style='color:#f8fafc'>{last_row['open']:.{dec}f}</span> "
+        f"H <span style='color:#f8fafc'>{last_row['high']:.{dec}f}</span> "
+        f"L <span style='color:#f8fafc'>{last_row['low']:.{dec}f}</span> "
+        f"C <span style='color:{price_color}'>{last_close:.{dec}f}</span>"
         f"</div>",
         unsafe_allow_html=True,
     )
@@ -734,10 +792,15 @@ def render_mt5_touch_chart(
             )
 
     if layers.get("levels", True) and signal_obj is not None:
+        entry_v = parse_price(signal_obj.entry_price)
+        sl_v = parse_price(signal_obj.stop_loss)
+        tp1_v, tp2_v, tp3_v = compute_three_tps(signal_obj, last_close)
         for label, val, col in [
-            ("ENTRY", parse_price(signal_obj.entry_price), "#38bdf8"),
-            ("SL", parse_price(signal_obj.stop_loss), "#fb7185"),
-            ("TP", parse_price(signal_obj.take_profit), "#4ade80"),
+            ("ENTRY", entry_v, "#38bdf8"),
+            ("SL", sl_v, "#fb7185"),
+            ("TP1", tp1_v, "#86efac"),
+            ("TP2", tp2_v, "#4ade80"),
+            ("TP3", tp3_v, "#16a34a"),
         ]:
             if val is not None:
                 fig.add_hline(
@@ -745,13 +808,13 @@ def render_mt5_touch_chart(
                     line_dash="dash",
                     line_width=1.2,
                     line_color=col,
-                    annotation_text=label,
+                    annotation_text=f"{label} {val:.{dec}f}",
                     annotation_position="top left",
                 )
 
     for line_item in custom_lines:
         p = line_item["price"]
-        lbl = line_item.get("label") or f"{p:.3f}"
+        lbl = line_item.get("label") or f"{p:.{dec}f}"
         col = line_item.get("color", "#f59e0b")
         fig.add_hline(
             y=p,
@@ -768,7 +831,7 @@ def render_mt5_touch_chart(
         y=last_close,
         xref="x",
         yref="y",
-        text=f"{last_close:.3f}",
+        text=f"{last_close:.{dec}f}",
         xanchor="left",
         xshift=6,
         showarrow=False,
@@ -777,22 +840,40 @@ def render_mt5_touch_chart(
         borderpad=3,
     )
 
-    y_min = float(view_df["low"].min())
-    y_max = float(view_df["high"].max())
-    y_mid = (y_min + y_max) / 2
-    y_half = max(((y_max - y_min) / 2) * zoom_factor, 1e-6)
+    y_axis_cfg = dict(
+        side="right",
+        automargin=True,
+        tickformat=f".{dec}f",
+        showgrid=True,
+        gridcolor="rgba(255,255,255,0.06)",
+        tickfont=dict(color="#e2e8f0", size=11),
+        showspikes=True,
+        spikemode="across",
+        spikesnap="cursor",
+        spikecolor="rgba(255,255,255,0.28)",
+        spikethickness=1,
+        fixedrange=False,
+    )
+
+    if zoom_factor is not None:
+        y_min = float(view_df["low"].min())
+        y_max = float(view_df["high"].max())
+        y_mid = (y_min + y_max) / 2
+        y_half = max(((y_max - y_min) / 2) * zoom_factor, 1e-6)
+        y_axis_cfg["range"] = [y_mid - y_half, y_mid + y_half]
 
     tick_step = max(1, n // 5)
     tick_vals = x_idx[::tick_step]
     tick_text = [x_labels[i] for i in tick_vals]
 
     fig.update_layout(
+        uirevision=chart_key,
         xaxis_rangeslider_visible=False,
-        dragmode="pan",
+        dragmode="zoom",
         height=680,
         paper_bgcolor="#111318",
         plot_bgcolor="#111318",
-        margin=dict(l=4, r=84, t=10, b=34),
+        margin=dict(l=6, r=115, t=12, b=36),
         showlegend=False,
         hovermode="closest",
     )
@@ -810,19 +891,7 @@ def render_mt5_touch_chart(
         spikethickness=1,
         fixedrange=False,
     )
-    fig.update_yaxes(
-        side="right",
-        range=[y_mid - y_half, y_mid + y_half],
-        showgrid=True,
-        gridcolor="rgba(255,255,255,0.06)",
-        tickfont=dict(color="#cbd5e1", size=12),
-        showspikes=True,
-        spikemode="across",
-        spikesnap="cursor",
-        spikecolor="rgba(255,255,255,0.28)",
-        spikethickness=1,
-        fixedrange=False,
-    )
+    fig.update_yaxes(**y_axis_cfg)
 
     st.plotly_chart(
         fig,
@@ -835,13 +904,14 @@ def render_mt5_touch_chart(
     )
 
 
-def render_signal_banner(signal: TradeSignal):
+def render_signal_banner(signal: TradeSignal, last_close: float):
+    tp1, tp2, tp3 = compute_three_tps(signal, last_close)
     st.markdown(f"### فیصلہ: **{signal.decision}**")
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Entry Price", signal.entry_price)
     c2.metric("Stop Loss (SL)", signal.stop_loss)
-    c3.metric("Take Profit (TP)", signal.take_profit)
-    c4.metric("Risk / Reward", signal.risk_reward)
+    c3.metric("TP1 / TP2", f"{format_price(tp1) if tp1 else signal.tp1} / {format_price(tp2) if tp2 else signal.tp2}")
+    c4.metric("TP3 (Final) & R:R", f"{format_price(tp3) if tp3 else signal.take_profit} ({signal.risk_reward})")
 
     with st.expander("SMC تفصیلات اور وجہ دیکھیں"):
         s1, s2, s3, s4 = st.columns(4)
@@ -897,8 +967,9 @@ client = genai.Client(api_key=api_key)
 st.session_state.setdefault("custom_lines", [])
 st.session_state.setdefault("focus_candles", 28)
 st.session_state.setdefault("zoom_factor", 0.75)
+st.session_state.setdefault("lock_zoom_range", True)
 
-tab_live, tab_chart = st.tabs(["📡 MT5 ٹچ SMC چارٹ", "🖼️ چارٹ امیج اینالائزر"])
+tab_live, tab_chart = st.tabs(["📡 MT5 زوم SMC چارٹ (3-TP)", "🖼️ چارٹ امیج اینالائزر"])
 
 with tab_live:
     col_coin, col_tf, col_custom = st.columns([2, 1, 2])
@@ -937,7 +1008,7 @@ with tab_live:
         "liq": l3.checkbox("EQH/EQL", value=True),
         "sweep": l4.checkbox("Sweeps", value=True),
         "bos": l5.checkbox("BOS/CHoCH", value=True),
-        "levels": l6.checkbox("SL/TP", value=True),
+        "levels": l6.checkbox("TP1-3/SL", value=True),
     }
 
     try:
@@ -947,14 +1018,16 @@ with tab_live:
         st.stop()
 
     last_close_val = float(df.iloc[-1]["close"])
+    dec = price_decimals(last_close_val)
 
-    # فوری MT5 زوم / اسکیل بٹنز
     b1, b2, b3, b4, b5 = st.columns(5)
     if b1.button("↕ پھیلائیں"):
         st.session_state["zoom_factor"] = max(0.2, round(st.session_state["zoom_factor"] - 0.15, 2))
+        st.session_state["lock_zoom_range"] = True
         st.rerun()
     if b2.button("↕ سکیڑیں"):
         st.session_state["zoom_factor"] = min(2.5, round(st.session_state["zoom_factor"] + 0.15, 2))
+        st.session_state["lock_zoom_range"] = True
         st.rerun()
     if b3.button("↔ کینڈل بڑی"):
         st.session_state["focus_candles"] = max(10, st.session_state["focus_candles"] - 6)
@@ -962,9 +1035,8 @@ with tab_live:
     if b4.button("↔ کینڈل چھوٹی"):
         st.session_state["focus_candles"] = min(100, st.session_state["focus_candles"] + 6)
         st.rerun()
-    if b5.button("↺ ری سیٹ"):
-        st.session_state["zoom_factor"] = 0.75
-        st.session_state["focus_candles"] = 28
+    if b5.button("↺ فری زوم"):
+        st.session_state["lock_zoom_range"] = not st.session_state["lock_zoom_range"]
         st.rerun()
 
     z1, z2 = st.columns([2, 2])
@@ -988,16 +1060,16 @@ with tab_live:
     p1, p2, p3, p4 = st.columns([2, 2, 1, 1])
     line_price_input = p1.number_input(
         "ٹک / پرائس لائن قیمت",
-        value=float(f"{last_close_val:.3f}"),
-        step=0.1,
-        format="%.3f",
+        value=float(f"{last_close_val:.{dec}f}"),
+        step=0.1 if dec >= 2 else 0.01,
+        format=f"%.{dec}f",
     )
     line_label_input = p2.text_input("لیبل (اختیاری)", placeholder="مثال: Mark / Key")
     if p3.button("لائن لگائیں"):
         st.session_state["custom_lines"].append(
             {
                 "price": float(line_price_input),
-                "label": line_label_input.strip() or f"Mark {line_price_input:.3f}",
+                "label": line_label_input.strip() or f"Mark {line_price_input:.{dec}f}",
                 "color": "#f59e0b",
             }
         )
@@ -1027,8 +1099,8 @@ with tab_live:
         f"کا تجزیہ کریں۔ Structure: {smc['structure']}, FVGs: {len(smc['fvgs'])}, "
         f"OBs: {len(smc['order_blocks'])}, Sweeps: {len(smc['sweeps'])}, "
         f"Breaks: {len(smc['structure_breaks'])}. "
-        f"BUY، SELL یا WAIT، entry_price، stop_loss، take_profit، risk_reward، "
-        f"market_structure، liquidity_zone، fvg_zone، order_block اور مختصر reason (اردو) دیں۔\n"
+        f"BUY، SELL یا WAIT، entry_price، stop_loss، tp1، tp2، tp3 (فائنل TP)، take_profit (tp3 کے برابر)، "
+        f"risk_reward، market_structure، liquidity_zone، fvg_zone، order_block اور مختصر reason (اردو) دیں۔\n"
         f"ڈیٹا: {recent_rows}"
     )
 
@@ -1041,10 +1113,11 @@ with tab_live:
         st.warning("AI سگنل عارضی طور پر دستیاب نہیں ہے؛ SMC چارٹ نیچے موجود ہے۔")
 
     if signal_obj is not None:
-        render_signal_banner(signal_obj)
+        render_signal_banner(signal_obj, last_close_val)
 
     render_risk_manager(signal_obj, last_close_val, kind)
 
+    chart_key = f"{kind}:{code}:{timeframe}:{focus_candles}:{zoom_factor if st.session_state['lock_zoom_range'] else 'free'}"
     render_mt5_touch_chart(
         df,
         smc,
@@ -1054,7 +1127,8 @@ with tab_live:
         layers,
         focus_candles,
         st.session_state["custom_lines"],
-        zoom_factor,
+        zoom_factor if st.session_state["lock_zoom_range"] else None,
+        chart_key,
     )
 
     if manual_refresh:
@@ -1078,12 +1152,12 @@ with tab_chart:
                 types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
                 (
                     "اس ٹریڈنگ چارٹ کا SMC تجزیہ کریں اور BUY، SELL یا WAIT، "
-                    "entry_price، stop_loss، take_profit، risk_reward، market_structure، "
-                    "liquidity_zone، fvg_zone، order_block اور مختصر reason (اردو) دیں۔"
+                    "entry_price، stop_loss، tp1، tp2، tp3، take_profit، risk_reward، "
+                    "market_structure، liquidity_zone، fvg_zone، order_block اور مختصر reason (اردو) دیں۔"
                 ),
             ]
             with st.spinner("چارٹ کا تجزیہ ہو رہا ہے..."):
                 signal = analyze_image_signal(client, contents)
             if signal:
-                render_signal_banner(signal)
+                render_signal_banner(signal, 0.0)
                 render_risk_manager(signal, 0.0, "mt5_gold")
