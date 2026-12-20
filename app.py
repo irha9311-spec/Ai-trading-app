@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 st.set_page_config(page_title="AI Trading Signal Analyzer", layout="wide")
 st.title("AI Trading Signal Analyzer")
-st.caption("کرپٹو کوائنز + گولڈ + ڈالر/فاریکس لائیو تجزیہ + چارٹ امیج تجزیہ")
+st.caption("کرپٹو کوائنز + XAUUSDT فیوچرز + گولڈ + ڈالر/فاریکس + چارٹ امیج تجزیہ")
 
 
 class TradeSignal(BaseModel):
@@ -30,6 +30,10 @@ MODELS = [
 ]
 
 MARKET_ASSETS = {
+    # فیوچرز / گولڈ
+    "XAUUSDT (Gold Futures)": ("futures", "XAUUSDT"),
+    "PAXG/USDT (Gold Token)": ("crypto", "PAXGUSDT"),
+    "XAU/USD (Gold Spot)": ("metal_fx", "XAUUSD"),
     # کرپٹو کوائنز (Binance)
     "BTC/USDT (Bitcoin)": ("crypto", "BTCUSDT"),
     "ETH/USDT (Ethereum)": ("crypto", "ETHUSDT"),
@@ -45,9 +49,7 @@ MARKET_ASSETS = {
     "DOT/USDT (Polkadot)": ("crypto", "DOTUSDT"),
     "LTC/USDT (Litecoin)": ("crypto", "LTCUSDT"),
     "SUI/USDT (Sui)": ("crypto", "SUIUSDT"),
-    "PAXG/USDT (Gold Token)": ("crypto", "PAXGUSDT"),
-    # گولڈ اور ڈالر / فاریکس
-    "XAU/USD (Gold Spot)": ("metal_fx", "XAUUSD"),
+    # ڈالر / فاریکس
     "EUR/USD (Euro / US Dollar)": ("metal_fx", "EURUSD"),
     "GBP/USD (British Pound / USD)": ("metal_fx", "GBPUSD"),
     "USD/JPY (US Dollar / Yen)": ("metal_fx", "USDJPY"),
@@ -106,6 +108,42 @@ def enrich_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _parse_klines_df(raw: list) -> pd.DataFrame:
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("خالی ڈیٹا موصول ہوا۔")
+    df = pd.DataFrame(
+        raw,
+        columns=[
+            "open_time",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "close_time",
+            "quote_volume",
+            "trades",
+            "taker_buy_base",
+            "taker_buy_quote",
+            "ignore",
+        ],
+    )
+    df["time"] = pd.to_datetime(df["open_time"], unit="ms")
+    return enrich_indicators(df)
+
+
+@st.cache_data(ttl=20)
+def fetch_binance_futures_klines(
+    symbol: str, interval: str, limit: int = 120
+) -> pd.DataFrame:
+    symbol = symbol.strip().upper()
+    url = "https://fapi.binance.com/fapi/v1/klines"
+    params = {"symbol": symbol, "interval": interval, "limit": limit}
+    resp = requests.get(url, params=params, timeout=10)
+    resp.raise_for_status()
+    return _parse_klines_df(resp.json())
+
+
 @st.cache_data(ttl=20)
 def fetch_binance_klines(symbol: str, interval: str, limit: int = 120) -> pd.DataFrame:
     symbol = symbol.strip().upper()
@@ -120,29 +158,7 @@ def fetch_binance_klines(symbol: str, interval: str, limit: int = 120) -> pd.Dat
         try:
             resp = requests.get(url, params=params, timeout=10)
             resp.raise_for_status()
-            raw = resp.json()
-            if not isinstance(raw, list) or not raw:
-                raise ValueError("خالی ڈیٹا موصول ہوا۔")
-
-            df = pd.DataFrame(
-                raw,
-                columns=[
-                    "open_time",
-                    "open",
-                    "high",
-                    "low",
-                    "close",
-                    "volume",
-                    "close_time",
-                    "quote_volume",
-                    "trades",
-                    "taker_buy_base",
-                    "taker_buy_quote",
-                    "ignore",
-                ],
-            )
-            df["time"] = pd.to_datetime(df["open_time"], unit="ms")
-            return enrich_indicators(df)
+            return _parse_klines_df(resp.json())
         except Exception as e:
             last_err = e
 
@@ -202,6 +218,25 @@ def fetch_usd_fx_rate(currency_code: str) -> pd.DataFrame:
 
 
 def fetch_market_data(kind: str, code: str, timeframe: str) -> tuple[pd.DataFrame, str]:
+    if kind == "futures":
+        try:
+            return (
+                fetch_binance_futures_klines(code, timeframe, limit=120),
+                "Binance Futures Klines",
+            )
+        except Exception:
+            if code == "XAUUSDT":
+                try:
+                    return (
+                        fetch_binance_klines("PAXGUSDT", timeframe, limit=120),
+                        "Binance PAXG Spot (XAUUSDT Fallback)",
+                    )
+                except Exception:
+                    return (
+                        fetch_stooq_history("XAUUSD"),
+                        "Stooq XAU/USD (Fallback)",
+                    )
+            raise
     if kind == "crypto":
         return fetch_binance_klines(code, timeframe, limit=120), "Binance Live Klines"
     if kind == "metal_fx":
@@ -265,7 +300,7 @@ with tab_live:
     col_coin, col_tf, col_custom = st.columns([2, 1, 2])
     with col_coin:
         selected_label = st.selectbox(
-            "کوائن / گولڈ / ڈالر منتخب کریں",
+            "فیوچرز / کوائن / گولڈ / ڈالر منتخب کریں",
             list(MARKET_ASSETS.keys()),
             index=0,
         )
@@ -273,13 +308,15 @@ with tab_live:
         timeframe = st.selectbox("ٹائم فریم", TIMEFRAMES, index=2)
     with col_custom:
         custom_symbol = st.text_input(
-            "یا کوئی اور کرپٹو سمبل لکھیں (اختیاری)",
-            placeholder="مثال: PEPEUSDT, LINKUSDT",
+            "یا کوئی اور فیوچرز/کرپٹو سمبل لکھیں (اختیاری)",
+            placeholder="مثال: XAUUSDT, BTCUSDT, PEPEUSDT",
         )
 
     if custom_symbol.strip():
-        kind, code = "crypto", custom_symbol.strip().upper()
-        display_name = code
+        sym = custom_symbol.strip().upper()
+        kind = "futures" if sym.endswith("USDT") and sym.startswith("XAU") else "crypto"
+        code = sym
+        display_name = sym
     else:
         kind, code = MARKET_ASSETS[selected_label]
         display_name = selected_label
