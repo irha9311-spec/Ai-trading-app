@@ -3,6 +3,7 @@ from io import StringIO
 from typing import Literal
 
 import pandas as pd
+import plotly.graph_objects as go
 import requests
 import streamlit as st
 from google import genai
@@ -11,7 +12,7 @@ from pydantic import BaseModel
 
 st.set_page_config(page_title="AI Trading Signal Analyzer", layout="wide")
 st.title("AI Trading Signal Analyzer")
-st.caption("کرپٹو کوائنز + XAUUSD+ / XAUUSDT + گولڈ + ڈالر/فاریکس + چارٹ امیج تجزیہ")
+st.caption("کینڈل چارٹ + لائیو کرپٹو / XAUUSD+ / گولڈ / ڈالر + چارٹ امیج تجزیہ")
 
 
 class TradeSignal(BaseModel):
@@ -30,12 +31,10 @@ MODELS = [
 ]
 
 MARKET_ASSETS = {
-    # MT5 / گولڈ / فیوچرز
     "XAUUSD+ (MT5 Gold)": ("mt5_gold", "XAU/USD"),
     "XAUUSDT (Gold Futures)": ("futures", "XAUUSDT"),
     "PAXG/USDT (Gold Token)": ("crypto", "PAXGUSDT"),
     "XAU/USD (Gold Spot)": ("metal_fx", "XAUUSD"),
-    # کرپٹو کوائنز (Binance)
     "BTC/USDT (Bitcoin)": ("crypto", "BTCUSDT"),
     "ETH/USDT (Ethereum)": ("crypto", "ETHUSDT"),
     "SOL/USDT (Solana)": ("crypto", "SOLUSDT"),
@@ -50,7 +49,6 @@ MARKET_ASSETS = {
     "DOT/USDT (Polkadot)": ("crypto", "DOTUSDT"),
     "LTC/USDT (Litecoin)": ("crypto", "LTCUSDT"),
     "SUI/USDT (Sui)": ("crypto", "SUIUSDT"),
-    # ڈالر / فاریکس
     "EUR/USD (Euro / US Dollar)": ("metal_fx", "EURUSD"),
     "GBP/USD (British Pound / USD)": ("metal_fx", "GBPUSD"),
     "USD/JPY (US Dollar / Yen)": ("metal_fx", "USDJPY"),
@@ -187,7 +185,6 @@ def fetch_binance_klines(symbol: str, interval: str, limit: int = 120) -> pd.Dat
         "https://data-api.binance.vision/api/v3/klines",
     ]
     params = {"symbol": symbol, "interval": interval, "limit": limit}
-
     last_err = None
     for url in endpoints:
         try:
@@ -196,7 +193,6 @@ def fetch_binance_klines(symbol: str, interval: str, limit: int = 120) -> pd.Dat
             return _parse_klines_df(resp.json())
         except Exception as e:
             last_err = e
-
     raise RuntimeError(f"Binance ڈیٹا نہیں مل سکا: {last_err}")
 
 
@@ -205,7 +201,6 @@ def fetch_stooq_history(code: str) -> pd.DataFrame:
     url = f"https://stooq.com/q/d/l/?s={code.lower()}&i=d"
     resp = requests.get(url, timeout=12)
     resp.raise_for_status()
-
     df = pd.read_csv(StringIO(resp.text))
     if df.empty or "Close" not in df.columns:
         raise ValueError("Stooq ڈیٹا دستیاب نہیں ہے۔")
@@ -254,7 +249,6 @@ def fetch_usd_fx_rate(currency_code: str) -> pd.DataFrame:
 
 def fetch_market_data(kind: str, code: str, timeframe: str) -> tuple[pd.DataFrame, str]:
     td_key = st.secrets.get("TWELVEDATA_API_KEY")
-
     if kind == "mt5_gold":
         if td_key:
             try:
@@ -271,7 +265,6 @@ def fetch_market_data(kind: str, code: str, timeframe: str) -> tuple[pd.DataFram
                 fetch_binance_klines("PAXGUSDT", timeframe, limit=120),
                 "Binance PAXG Spot (Fallback)",
             )
-
     if kind == "futures":
         try:
             return (
@@ -286,10 +279,7 @@ def fetch_market_data(kind: str, code: str, timeframe: str) -> tuple[pd.DataFram
                         "Binance PAXG Spot (XAUUSDT Fallback)",
                     )
                 except Exception:
-                    return (
-                        fetch_stooq_history("XAUUSD"),
-                        "Stooq XAU/USD (Fallback)",
-                    )
+                    return fetch_stooq_history("XAUUSD"), "Stooq XAU/USD (Fallback)"
             raise
     if kind == "crypto":
         return fetch_binance_klines(code, timeframe, limit=120), "Binance Live Klines"
@@ -331,7 +321,6 @@ def analyze_signal(client, contents):
             "سرور عارضی طور پر مصروف ہے، براہِ کرم 30 سیکنڈ بعد دوبارہ دبائیں۔"
         )
         return None
-
     signal = response.parsed
     if signal is None and response.text:
         signal = TradeSignal.model_validate_json(response.text)
@@ -348,13 +337,18 @@ if not api_key:
 
 client = genai.Client(api_key=api_key)
 
-tab_live, tab_chart = st.tabs(["📡 لائیو آن لائن اینالائزر", "🖼️ چارٹ امیج اینالائزر"])
+st.session_state.setdefault("live_df", None)
+st.session_state.setdefault("live_source", "")
+st.session_state.setdefault("live_key", "")
+st.session_state.setdefault("last_signal", None)
+
+tab_live, tab_chart = st.tabs(["📡 لائیو کینڈل چارٹ و تجزیہ", "🖼️ چارٹ امیج اینالائزر"])
 
 with tab_live:
     col_coin, col_tf, col_custom = st.columns([2, 1, 2])
     with col_coin:
         selected_label = st.selectbox(
-            "MT5 / فیوچرز / کوائن / گولڈ / ڈالر منتخب کریں",
+            "سمبل منتخب کریں",
             list(MARKET_ASSETS.keys()),
             index=0,
         )
@@ -379,18 +373,29 @@ with tab_live:
         kind, code = MARKET_ASSETS[selected_label]
         display_name = selected_label
 
-    col_btn1, col_btn2 = st.columns([1, 1])
-    load_live = col_btn1.button("لائیو ڈیٹا اور چارٹ دکھائیں")
-    run_live_ai = col_btn2.button("لائیو AI تجزیہ کریں", type="primary")
+    current_key = f"{kind}:{code}:{timeframe}"
 
-    if load_live or run_live_ai:
+    c_toggle, c_btn = st.columns([2, 1])
+    auto_refresh = c_toggle.toggle("چارٹ آٹو اپ ڈیٹ (ہر 30 سیکنڈ)", value=False)
+    manual_refresh = c_btn.button("چارٹ ریفریش کریں")
+
+    if (
+        st.session_state["live_df"] is None
+        or st.session_state["live_key"] != current_key
+        or manual_refresh
+        or auto_refresh
+    ):
         try:
             df, source_name = fetch_market_data(kind, code, timeframe)
+            st.session_state["live_df"] = df
+            st.session_state["live_source"] = source_name
+            st.session_state["live_key"] = current_key
         except Exception as e:
             st.error(f"ڈیٹا لوڈ نہیں ہو سکا: {e}")
-            st.stop()
 
-        st.caption(f"ڈیٹا سورس: {source_name}")
+    df = st.session_state["live_df"]
+    if df is not None and not df.empty:
+        st.caption(f"ڈیٹا سورس: {st.session_state['live_source']}")
         last_row = df.iloc[-1]
         prev_row = df.iloc[-2] if len(df) > 1 else last_row
         change_pct = (
@@ -400,28 +405,37 @@ with tab_live:
         )
 
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric(
-            f"{display_name} قیمت",
-            f"{last_row['close']:.6g}",
-            f"{change_pct:+.2f}%",
-        )
+        m1.metric(f"{display_name} قیمت", f"{last_row['close']:.6g}", f"{change_pct:+.2f}%")
         m2.metric("RSI (14)", f"{last_row['rsi_14']:.2f}")
         m3.metric("EMA 20", f"{last_row['ema_20']:.6g}")
         m4.metric("EMA 50", f"{last_row['ema_50']:.6g}")
 
         if len(df) > 1:
-            chart_df = df.set_index("time")[["close", "ema_20", "ema_50"]]
-            st.line_chart(chart_df, use_container_width=True)
+            fig = go.Figure(
+                data=[
+                    go.Candlestick(
+                        x=df["time"],
+                        open=df["open"],
+                        high=df["high"],
+                        low=df["low"],
+                        close=df["close"],
+                        name="Price",
+                    )
+                ]
+            )
+            fig.add_trace(go.Scatter(x=df["time"], y=df["ema_20"], mode="lines", name="EMA 20"))
+            fig.add_trace(go.Scatter(x=df["time"], y=df["ema_50"], mode="lines", name="EMA 50"))
+            fig.update_layout(
+                title=f"{display_name} ({timeframe})",
+                xaxis_rangeslider_visible=False,
+                height=460,
+                template="plotly_dark",
+            )
+            st.plotly_chart(fig, use_container_width=True)
         else:
             st.info("اس جوڑے کے لیے صرف اسپاٹ ریٹ دستیاب ہے، کینڈل چارٹ نہیں۔")
 
-        with st.expander("تازہ ترین ڈیٹا دیکھیں"):
-            st.dataframe(
-                df[["time", "open", "high", "low", "close", "volume", "rsi_14"]].tail(15),
-                use_container_width=True,
-            )
-
-        if run_live_ai:
+        if st.button("اس چارٹ کا AI تجزیہ کریں", type="primary"):
             recent_rows = (
                 df[
                     [
@@ -440,31 +454,33 @@ with tab_live:
                 .assign(time=lambda x: x["time"].astype(str))
                 .to_dict(orient="records")
             )
-
             prompt = (
-                f"آپ ایک ٹریڈنگ تجزیہ کار ہیں۔ {display_name} ({timeframe}, سورس: {source_name}) "
-                f"کے لائیو مارکیٹ ڈیٹا اور انڈیکیٹرز کا تجزیہ کریں۔ BUY، SELL یا WAIT میں سے "
-                f"فیصلہ، entry_price، stop_loss، take_profit، risk_reward اور مختصر reason "
-                f"(اردو میں) دیں۔\nڈیٹا: {recent_rows}"
+                f"{display_name} ({timeframe}, سورس: {st.session_state['live_source']}) کا تجزیہ کریں۔ "
+                f"BUY، SELL یا WAIT، entry_price، stop_loss، take_profit، risk_reward اور مختصر reason (اردو) دیں۔\n"
+                f"ڈیٹا: {recent_rows}"
             )
-            with st.spinner("لائیو ڈیٹا کا AI تجزیہ ہو رہا ہے..."):
+            with st.spinner("چارٹ کا AI تجزیہ ہو رہا ہے..."):
                 signal = analyze_signal(client, [prompt])
             if signal:
-                render_signal(signal)
+                st.session_state["last_signal"] = signal
+
+    if st.session_state["last_signal"] is not None:
+        render_signal(st.session_state["last_signal"])
+
+    if auto_refresh:
+        time.sleep(30)
+        st.rerun()
 
 with tab_chart:
     uploaded_file = st.file_uploader(
         "چارٹ کی تصویر اپلوڈ کریں",
         type=["png", "jpg", "jpeg", "webp"],
     )
-
     if uploaded_file is not None:
         st.image(uploaded_file, caption="اپلوڈ شدہ چارٹ", use_container_width=True)
-
         if st.button("تصویر کا تجزیہ کریں"):
             image_bytes = uploaded_file.getvalue()
             mime_type = uploaded_file.type or "image/png"
-
             contents = [
                 types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
                 (
