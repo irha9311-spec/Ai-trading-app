@@ -1,3 +1,4 @@
+import re
 import time
 from io import StringIO
 from typing import Literal
@@ -12,7 +13,9 @@ from pydantic import BaseModel
 
 st.set_page_config(page_title="AI Trading Signal Analyzer", layout="wide")
 st.title("AI Trading Signal Analyzer")
-st.caption("کینڈل چارٹ + لائیو کرپٹو / XAUUSD+ / گولڈ / ڈالر + چارٹ امیج تجزیہ")
+st.caption(
+    "آٹو SMC تجزیہ (Liquidity, FVG, Order Blocks, Candles) + لائیو کینڈل چارٹ + امیج تجزیہ"
+)
 
 
 class TradeSignal(BaseModel):
@@ -21,6 +24,10 @@ class TradeSignal(BaseModel):
     stop_loss: str
     take_profit: str
     risk_reward: str
+    market_structure: str
+    liquidity_zone: str
+    fvg_zone: str
+    order_block: str
     reason: str
 
 
@@ -61,6 +68,18 @@ MARKET_ASSETS = {
 }
 
 TIMEFRAMES = ["1m", "5m", "15m", "1h", "4h", "1d"]
+
+
+def parse_price(value: str) -> float | None:
+    if not value:
+        return None
+    match = re.search(r"[-+]?\d*\.?\d+", value.replace(",", ""))
+    if not match:
+        return None
+    try:
+        return float(match.group(0))
+    except ValueError:
+        return None
 
 
 def generate_with_fallback(client, contents, config=None):
@@ -105,6 +124,84 @@ def enrich_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["ema_50"] = df["close"].ewm(span=50, adjust=False).mean()
     df["rsi_14"] = compute_rsi(df["close"], 14)
     return df
+
+
+def detect_smc_zones(df: pd.DataFrame) -> dict:
+    zones = {
+        "swing_high": None,
+        "swing_low": None,
+        "fvgs": [],
+        "order_blocks": [],
+        "structure": "Range / Sideways",
+    }
+    if len(df) < 10:
+        return zones
+
+    recent = df.tail(60).reset_index(drop=True)
+    zones["swing_high"] = float(recent["high"].max())
+    zones["swing_low"] = float(recent["low"].min())
+
+    # Market Structure (آخری دو swing highs/lows کا موازنہ)
+    highs = recent["high"]
+    lows = recent["low"]
+    if highs.iloc[-1] > highs.iloc[-25:-1].max() and lows.iloc[-1] > lows.iloc[-25:-1].min():
+        zones["structure"] = "Bullish (HH / HL)"
+    elif highs.iloc[-1] < highs.iloc[-25:-1].max() and lows.iloc[-1] < lows.iloc[-25:-1].min():
+        zones["structure"] = "Bearish (LH / LL)"
+    else:
+        zones["structure"] = "Consolidation / Liquidity Build"
+
+    # Fair Value Gaps (3-candle imbalance)
+    for i in range(2, len(recent)):
+        prev2 = recent.iloc[i - 2]
+        curr = recent.iloc[i]
+        if curr["low"] > prev2["high"]:
+            zones["fvgs"].append(
+                {
+                    "type": "Bullish FVG",
+                    "top": float(curr["low"]),
+                    "bottom": float(prev2["high"]),
+                    "time": curr["time"],
+                }
+            )
+        elif curr["high"] < prev2["low"]:
+            zones["fvgs"].append(
+                {
+                    "type": "Bearish FVG",
+                    "top": float(prev2["low"]),
+                    "bottom": float(curr["high"]),
+                    "time": curr["time"],
+                }
+            )
+
+    # Order Blocks (تیز امپلس سے پہلے آخری مخالف کینڈل)
+    for i in range(1, len(recent) - 1):
+        prev_c = recent.iloc[i]
+        next_c = recent.iloc[i + 1]
+        body = abs(next_c["close"] - next_c["open"])
+        avg_body = (recent["close"] - recent["open"]).abs().tail(20).mean() or 1e-9
+        if next_c["close"] > next_c["open"] and body > avg_body * 1.6 and prev_c["close"] < prev_c["open"]:
+            zones["order_blocks"].append(
+                {
+                    "type": "Bullish OB",
+                    "top": float(prev_c["high"]),
+                    "bottom": float(prev_c["low"]),
+                    "time": prev_c["time"],
+                }
+            )
+        elif next_c["close"] < next_c["open"] and body > avg_body * 1.6 and prev_c["close"] > prev_c["open"]:
+            zones["order_blocks"].append(
+                {
+                    "type": "Bearish OB",
+                    "top": float(prev_c["high"]),
+                    "bottom": float(prev_c["low"]),
+                    "time": prev_c["time"],
+                }
+            )
+
+    zones["fvgs"] = zones["fvgs"][-3:]
+    zones["order_blocks"] = zones["order_blocks"][-3:]
+    return zones
 
 
 def _parse_klines_df(raw: list) -> pd.DataFrame:
@@ -298,18 +395,45 @@ def fetch_market_data(kind: str, code: str, timeframe: str) -> tuple[pd.DataFram
     raise ValueError("نامعلوم مارکیٹ قسم۔")
 
 
-def render_signal(signal: TradeSignal):
-    st.subheader(f"فیصلہ: {signal.decision}")
+def render_signal_banner(signal: TradeSignal):
+    st.markdown(f"### فیصلہ: **{signal.decision}**")
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Entry Price", signal.entry_price)
-    c2.metric("Stop Loss", signal.stop_loss)
-    c3.metric("Take Profit", signal.take_profit)
+    c2.metric("Stop Loss (SL)", signal.stop_loss)
+    c3.metric("Take Profit (TP)", signal.take_profit)
     c4.metric("Risk / Reward", signal.risk_reward)
+
+    s1, s2, s3, s4 = st.columns(4)
+    s1.info(f"**Structure:** {signal.market_structure}")
+    s2.info(f"**Liquidity:** {signal.liquidity_zone}")
+    s3.info(f"**FVG:** {signal.fvg_zone}")
+    s4.info(f"**Order Block:** {signal.order_block}")
+
     st.write(f"**وجہ:** {signal.reason}")
-    st.caption("نوٹ: یہ صرف تجزیہ ہے، مالی مشورہ نہیں۔")
+    st.caption("نوٹ: یہ صرف خودکار تجزیہ ہے، مالی مشورہ نہیں۔")
 
 
-def analyze_signal(client, contents):
+@st.cache_data(ttl=300)
+def cached_ai_analysis(
+    cache_key: str,
+    api_key: str,
+    prompt_text: str,
+) -> dict:
+    client = genai.Client(api_key=api_key)
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        response_schema=TradeSignal,
+    )
+    response = generate_with_fallback(client, contents=[prompt_text], config=config)
+    signal = response.parsed
+    if signal is None and response.text:
+        signal = TradeSignal.model_validate_json(response.text)
+    if signal is None:
+        raise ValueError("سگنل پارس نہیں ہو سکا۔")
+    return signal.model_dump()
+
+
+def analyze_image_signal(client, contents):
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
         response_schema=TradeSignal,
@@ -317,9 +441,7 @@ def analyze_signal(client, contents):
     try:
         response = generate_with_fallback(client, contents=contents, config=config)
     except Exception:
-        st.error(
-            "سرور عارضی طور پر مصروف ہے، براہِ کرم 30 سیکنڈ بعد دوبارہ دبائیں۔"
-        )
+        st.error("سرور عارضی طور پر مصروف ہے، براہِ کرم 30 سیکنڈ بعد دوبارہ دبائیں۔")
         return None
     signal = response.parsed
     if signal is None and response.text:
@@ -337,21 +459,12 @@ if not api_key:
 
 client = genai.Client(api_key=api_key)
 
-st.session_state.setdefault("live_df", None)
-st.session_state.setdefault("live_source", "")
-st.session_state.setdefault("live_key", "")
-st.session_state.setdefault("last_signal", None)
-
-tab_live, tab_chart = st.tabs(["📡 لائیو کینڈل چارٹ و تجزیہ", "🖼️ چارٹ امیج اینالائزر"])
+tab_live, tab_chart = st.tabs(["📡 آٹو SMC کینڈل چارٹ و سگنل", "🖼️ چارٹ امیج اینالائزر"])
 
 with tab_live:
     col_coin, col_tf, col_custom = st.columns([2, 1, 2])
     with col_coin:
-        selected_label = st.selectbox(
-            "سمبل منتخب کریں",
-            list(MARKET_ASSETS.keys()),
-            index=0,
-        )
+        selected_label = st.selectbox("سمبل منتخب کریں", list(MARKET_ASSETS.keys()), index=0)
     with col_tf:
         timeframe = st.selectbox("ٹائم فریم", TIMEFRAMES, index=1)
     with col_custom:
@@ -373,99 +486,132 @@ with tab_live:
         kind, code = MARKET_ASSETS[selected_label]
         display_name = selected_label
 
-    current_key = f"{kind}:{code}:{timeframe}"
+    c_auto, c_refresh, c_reai = st.columns([2, 1, 1])
+    auto_refresh = c_auto.toggle("چارٹ آٹو اپ ڈیٹ (ہر 30 سیکنڈ)", value=False)
+    manual_refresh = c_refresh.button("چارٹ ریفریش")
+    force_ai = c_reai.button("دوبارہ AI تجزیہ", type="primary")
 
-    c_toggle, c_btn = st.columns([2, 1])
-    auto_refresh = c_toggle.toggle("چارٹ آٹو اپ ڈیٹ (ہر 30 سیکنڈ)", value=False)
-    manual_refresh = c_btn.button("چارٹ ریفریش کریں")
+    try:
+        df, source_name = fetch_market_data(kind, code, timeframe)
+    except Exception as e:
+        st.error(f"ڈیٹا لوڈ نہیں ہو سکا: {e}")
+        st.stop()
 
-    if (
-        st.session_state["live_df"] is None
-        or st.session_state["live_key"] != current_key
-        or manual_refresh
-        or auto_refresh
-    ):
-        try:
-            df, source_name = fetch_market_data(kind, code, timeframe)
-            st.session_state["live_df"] = df
-            st.session_state["live_source"] = source_name
-            st.session_state["live_key"] = current_key
-        except Exception as e:
-            st.error(f"ڈیٹا لوڈ نہیں ہو سکا: {e}")
+    smc = detect_smc_zones(df)
+    last_row = df.iloc[-1]
+    prev_row = df.iloc[-2] if len(df) > 1 else last_row
+    change_pct = (
+        ((last_row["close"] - prev_row["close"]) / prev_row["close"]) * 100
+        if prev_row["close"] != 0
+        else 0.0
+    )
 
-    df = st.session_state["live_df"]
-    if df is not None and not df.empty:
-        st.caption(f"ڈیٹا سورس: {st.session_state['live_source']}")
-        last_row = df.iloc[-1]
-        prev_row = df.iloc[-2] if len(df) > 1 else last_row
-        change_pct = (
-            ((last_row["close"] - prev_row["close"]) / prev_row["close"]) * 100
-            if prev_row["close"] != 0
-            else 0.0
+    candle_bucket = str(last_row["time"])
+    analysis_key = f"{kind}:{code}:{timeframe}:{candle_bucket}"
+    if force_ai:
+        cached_ai_analysis.clear()
+        analysis_key = f"{analysis_key}:{int(time.time() // 5)}"
+
+    recent_rows = (
+        df[["time", "open", "high", "low", "close", "volume", "ema_20", "ema_50", "rsi_14"]]
+        .tail(25)
+        .assign(time=lambda x: x["time"].astype(str))
+        .to_dict(orient="records")
+    )
+
+    prompt_text = (
+        f"آپ ایک SMC ٹریڈنگ تجزیہ کار ہیں۔ {display_name} ({timeframe}, سورس: {source_name}) "
+        f"کا تجزیہ کریں۔ Structure: {smc['structure']}, Swing High: {smc['swing_high']}, "
+        f"Swing Low: {smc['swing_low']}, FVGs: {len(smc['fvgs'])}, OBs: {len(smc['order_blocks'])}. "
+        f"BUY، SELL یا WAIT، entry_price، stop_loss، take_profit، risk_reward، "
+        f"market_structure، liquidity_zone، fvg_zone، order_block اور مختصر reason (اردو) دیں۔\n"
+        f"ڈیٹا: {recent_rows}"
+    )
+
+    signal_obj = None
+    try:
+        with st.spinner("چارٹ اور SMC زونز کا خودکار تجزیہ ہو رہا ہے..."):
+            signal_dict = cached_ai_analysis(analysis_key, api_key, prompt_text)
+            signal_obj = TradeSignal.model_validate(signal_dict)
+    except Exception:
+        st.warning("AI سگنل عارضی طور پر دستیاب نہیں ہے؛ چارٹ اور SMC زونز نیچے موجود ہیں۔")
+
+    if signal_obj is not None:
+        render_signal_banner(signal_obj)
+
+    st.caption(f"ڈیٹا سورس: {source_name}")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric(f"{display_name} قیمت", f"{last_row['close']:.6g}", f"{change_pct:+.2f}%")
+    m2.metric("RSI (14)", f"{last_row['rsi_14']:.2f}")
+    m3.metric("EMA 20", f"{last_row['ema_20']:.6g}")
+    m4.metric("EMA 50", f"{last_row['ema_50']:.6g}")
+
+    if len(df) > 1:
+        fig = go.Figure(
+            data=[
+                go.Candlestick(
+                    x=df["time"],
+                    open=df["open"],
+                    high=df["high"],
+                    low=df["low"],
+                    close=df["close"],
+                    name="Price",
+                )
+            ]
         )
+        fig.add_trace(go.Scatter(x=df["time"], y=df["ema_20"], mode="lines", name="EMA 20"))
+        fig.add_trace(go.Scatter(x=df["time"], y=df["ema_50"], mode="lines", name="EMA 50"))
 
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric(f"{display_name} قیمت", f"{last_row['close']:.6g}", f"{change_pct:+.2f}%")
-        m2.metric("RSI (14)", f"{last_row['rsi_14']:.2f}")
-        m3.metric("EMA 20", f"{last_row['ema_20']:.6g}")
-        m4.metric("EMA 50", f"{last_row['ema_50']:.6g}")
+        # FVG زونز
+        for fvg in smc["fvgs"]:
+            color = "rgba(0, 200, 150, 0.16)" if "Bullish" in fvg["type"] else "rgba(255, 80, 80, 0.16)"
+            fig.add_hrect(
+                y0=fvg["bottom"],
+                y1=fvg["top"],
+                fillcolor=color,
+                line_width=0,
+                annotation_text=fvg["type"],
+                annotation_position="top left",
+            )
 
-        if len(df) > 1:
-            fig = go.Figure(
-                data=[
-                    go.Candlestick(
-                        x=df["time"],
-                        open=df["open"],
-                        high=df["high"],
-                        low=df["low"],
-                        close=df["close"],
-                        name="Price",
+        # Order Blocks
+        for ob in smc["order_blocks"]:
+            line_color = "green" if "Bullish" in ob["type"] else "red"
+            fig.add_hline(
+                y=ob["close"] if "close" in ob else (ob["top"] + ob["bottom"]) / 2,
+                line_dash="dot",
+                line_color=line_color,
+                annotation_text=ob["type"],
+            )
+
+        # Entry / SL / TP لکیریں
+        if signal_obj is not None:
+            for label, val, col in [
+                ("ENTRY", parse_price(signal_obj.entry_price), "cyan"),
+                ("SL", parse_price(signal_obj.stop_loss), "crimson"),
+                ("TP", parse_price(signal_obj.take_profit), "lime"),
+            ]:
+                if val is not None:
+                    fig.add_hline(
+                        y=val,
+                        line_dash="dash",
+                        line_color=col,
+                        annotation_text=f"{label}: {val}",
+                        annotation_position="right",
                     )
-                ]
-            )
-            fig.add_trace(go.Scatter(x=df["time"], y=df["ema_20"], mode="lines", name="EMA 20"))
-            fig.add_trace(go.Scatter(x=df["time"], y=df["ema_50"], mode="lines", name="EMA 50"))
-            fig.update_layout(
-                title=f"{display_name} ({timeframe})",
-                xaxis_rangeslider_visible=False,
-                height=460,
-                template="plotly_dark",
-            )
-            st.plotly_chart(fig, use_container_width=True)
-        else:
-            st.info("اس جوڑے کے لیے صرف اسپاٹ ریٹ دستیاب ہے، کینڈل چارٹ نہیں۔")
 
-        if st.button("اس چارٹ کا AI تجزیہ کریں", type="primary"):
-            recent_rows = (
-                df[
-                    [
-                        "time",
-                        "open",
-                        "high",
-                        "low",
-                        "close",
-                        "volume",
-                        "ema_20",
-                        "ema_50",
-                        "rsi_14",
-                    ]
-                ]
-                .tail(25)
-                .assign(time=lambda x: x["time"].astype(str))
-                .to_dict(orient="records")
-            )
-            prompt = (
-                f"{display_name} ({timeframe}, سورس: {st.session_state['live_source']}) کا تجزیہ کریں۔ "
-                f"BUY، SELL یا WAIT، entry_price، stop_loss، take_profit، risk_reward اور مختصر reason (اردو) دیں۔\n"
-                f"ڈیٹا: {recent_rows}"
-            )
-            with st.spinner("چارٹ کا AI تجزیہ ہو رہا ہے..."):
-                signal = analyze_signal(client, [prompt])
-            if signal:
-                st.session_state["last_signal"] = signal
+        fig.update_layout(
+            title=f"{display_name} ({timeframe}) — {smc['structure']}",
+            xaxis_rangeslider_visible=False,
+            height=520,
+            template="plotly_dark",
+        )
+        st.plotly_chart(fig, use_container_width=True)
+    else:
+        st.info("اس جوڑے کے لیے صرف اسپاٹ ریٹ دستیاب ہے، کینڈل چارٹ نہیں۔")
 
-    if st.session_state["last_signal"] is not None:
-        render_signal(st.session_state["last_signal"])
+    if manual_refresh:
+        st.rerun()
 
     if auto_refresh:
         time.sleep(30)
@@ -484,12 +630,12 @@ with tab_chart:
             contents = [
                 types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
                 (
-                    "اس ٹریڈنگ چارٹ کا تجزیہ کریں اور BUY، SELL یا WAIT میں سے "
-                    "فیصلہ، entry_price، stop_loss، take_profit، risk_reward اور "
-                    "مختصر reason (اردو میں) دیں۔"
+                    "اس ٹریڈنگ چارٹ کا SMC تجزیہ کریں اور BUY، SELL یا WAIT، "
+                    "entry_price، stop_loss، take_profit، risk_reward، market_structure، "
+                    "liquidity_zone، fvg_zone، order_block اور مختصر reason (اردو) دیں۔"
                 ),
             ]
             with st.spinner("چارٹ کا تجزیہ ہو رہا ہے..."):
-                signal = analyze_signal(client, contents)
+                signal = analyze_image_signal(client, contents)
             if signal:
-                render_signal(signal)
+                render_signal_banner(signal)
