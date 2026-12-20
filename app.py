@@ -14,7 +14,20 @@ from pydantic import BaseModel
 st.set_page_config(page_title="AI Trading Signal Analyzer", layout="wide")
 st.title("AI Trading Signal Analyzer")
 st.caption(
-    "MT5 اسٹائل زوم و فوکس کینڈل چارٹ + کسٹم پرائس لائنز + آٹو SMC مارکنگ + AI سگنل"
+    "MT5 ٹچ چارٹ + رسک مینجمنٹ (% Risk / Lot Size) + آٹو SMC مارکنگ + AI سگنل"
+)
+
+# موبائل پر پیج اسکرول کے بجائے چارٹ ٹچ/فنگر کنٹرول کو ترجیح دینے کے لیے CSS
+st.markdown(
+    """
+    <style>
+    .stPlotlyChart, .js-plotly-plot, .plot-container, .svg-container {
+        touch-action: none !important;
+        overscroll-behavior: contain !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 
@@ -488,7 +501,50 @@ def fetch_market_data(kind: str, code: str, timeframe: str) -> tuple[pd.DataFram
     raise ValueError("نامعلوم مارکیٹ قسم۔")
 
 
-def render_mt5_zoom_chart(
+def render_risk_manager(signal_obj, last_close: float, kind: str):
+    st.markdown("### رسک مینجمنٹ (Risk & Reward)")
+    r1, r2, r3, r4 = st.columns(4)
+    balance = r1.number_input("اکاؤنٹ بیلنس ($)", min_value=10.0, value=1000.0, step=50.0)
+    risk_pct = r2.number_input("رسک % (Risk)", min_value=0.1, max_value=20.0, value=1.0, step=0.25)
+    target_rr = r3.number_input("ٹارگٹ R:R (مثلاً 2.0)", min_value=0.5, max_value=10.0, value=2.0, step=0.25)
+    contract_size = r4.number_input(
+        "کانٹریکٹ / یونٹ سائز",
+        min_value=1.0,
+        value=100.0 if kind in ("mt5_gold", "metal_fx") else 1.0,
+        step=1.0,
+    )
+
+    risk_amount = balance * (risk_pct / 100.0)
+    reward_pct = risk_pct * target_rr
+    reward_amount = risk_amount * target_rr
+
+    entry_val = parse_price(signal_obj.entry_price) if signal_obj else last_close
+    sl_val = parse_price(signal_obj.stop_loss) if signal_obj else None
+    tp_val = parse_price(signal_obj.take_profit) if signal_obj else None
+
+    sl_dist = abs(entry_val - sl_val) if (entry_val is not None and sl_val is not None) else 0.0
+    tp_dist = abs(tp_val - entry_val) if (entry_val is not None and tp_val is not None) else 0.0
+
+    if sl_dist > 0:
+        est_lots = risk_amount / (sl_dist * contract_size)
+        actual_rr = (tp_dist / sl_dist) if tp_dist > 0 else target_rr
+        actual_reward_pct = risk_pct * actual_rr
+        actual_reward_amt = risk_amount * actual_rr
+    else:
+        est_lots = 0.0
+        actual_rr = target_rr
+        actual_reward_pct = reward_pct
+        actual_reward_amt = reward_amount
+
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("رسک (Risk)", f"-${risk_amount:.2f}", f"-{risk_pct:.2f}%")
+    k2.metric("ممکنہ منافع (TP)", f"+${actual_reward_amt:.2f}", f"+{actual_reward_pct:.2f}%")
+    k3.metric("R:R Ratio", f"1 : {actual_rr:.2f}")
+    k4.metric("SL فاصلہ", f"{sl_dist:.4g}" if sl_dist > 0 else "N/A")
+    k5.metric("اندازاً Lot / Units", f"{est_lots:.2f}" if est_lots > 0 else "N/A")
+
+
+def render_mt5_touch_chart(
     df: pd.DataFrame,
     smc: dict,
     signal_obj,
@@ -505,7 +561,7 @@ def render_mt5_zoom_chart(
 
     total_df = df.tail(120).reset_index(drop=True)
     n_total = len(total_df)
-    window_size = max(12, min(n_total, int(focus_candles)))
+    window_size = max(10, min(n_total, int(focus_candles)))
     offset = max(0, n_total - window_size)
     view_df = total_df.iloc[offset:].reset_index(drop=True)
     n = len(view_df)
@@ -693,7 +749,6 @@ def render_mt5_zoom_chart(
                     annotation_position="top left",
                 )
 
-    # یوزر کی لگائی ہوئی ٹک مارک / پرائس لائنز
     for line_item in custom_lines:
         p = line_item["price"]
         lbl = line_item.get("label") or f"{p:.3f}"
@@ -707,7 +762,6 @@ def render_mt5_zoom_chart(
             annotation_position="right",
         )
 
-    # موجودہ قیمت کی لکیر + بیج
     fig.add_hline(y=last_close, line_dash="dot", line_width=1, line_color=price_color)
     fig.add_annotation(
         x=n - 1,
@@ -723,7 +777,6 @@ def render_mt5_zoom_chart(
         borderpad=3,
     )
 
-    # عمودی زوم (فوکس) رینج
     y_min = float(view_df["low"].min())
     y_max = float(view_df["high"].max())
     y_mid = (y_min + y_max) / 2
@@ -736,10 +789,10 @@ def render_mt5_zoom_chart(
     fig.update_layout(
         xaxis_rangeslider_visible=False,
         dragmode="pan",
-        height=660,
+        height=680,
         paper_bgcolor="#111318",
         plot_bgcolor="#111318",
-        margin=dict(l=4, r=82, t=10, b=34),
+        margin=dict(l=4, r=84, t=10, b=34),
         showlegend=False,
         hovermode="closest",
     )
@@ -762,7 +815,7 @@ def render_mt5_zoom_chart(
         range=[y_mid - y_half, y_mid + y_half],
         showgrid=True,
         gridcolor="rgba(255,255,255,0.06)",
-        tickfont=dict(color="#cbd5e1", size=11),
+        tickfont=dict(color="#cbd5e1", size=12),
         showspikes=True,
         spikemode="across",
         spikesnap="cursor",
@@ -842,8 +895,10 @@ if not api_key:
 
 client = genai.Client(api_key=api_key)
 st.session_state.setdefault("custom_lines", [])
+st.session_state.setdefault("focus_candles", 28)
+st.session_state.setdefault("zoom_factor", 0.75)
 
-tab_live, tab_chart = st.tabs(["📡 MT5 زوم SMC چارٹ", "🖼️ چارٹ امیج اینالائزر"])
+tab_live, tab_chart = st.tabs(["📡 MT5 ٹچ SMC چارٹ", "🖼️ چارٹ امیج اینالائزر"])
 
 with tab_live:
     col_coin, col_tf, col_custom = st.columns([2, 1, 2])
@@ -893,10 +948,42 @@ with tab_live:
 
     last_close_val = float(df.iloc[-1]["close"])
 
-    # MT5 جیسا زوم، فوکس اور پرائس لائن کنٹرول
+    # فوری MT5 زوم / اسکیل بٹنز
+    b1, b2, b3, b4, b5 = st.columns(5)
+    if b1.button("↕ پھیلائیں"):
+        st.session_state["zoom_factor"] = max(0.2, round(st.session_state["zoom_factor"] - 0.15, 2))
+        st.rerun()
+    if b2.button("↕ سکیڑیں"):
+        st.session_state["zoom_factor"] = min(2.5, round(st.session_state["zoom_factor"] + 0.15, 2))
+        st.rerun()
+    if b3.button("↔ کینڈل بڑی"):
+        st.session_state["focus_candles"] = max(10, st.session_state["focus_candles"] - 6)
+        st.rerun()
+    if b4.button("↔ کینڈل چھوٹی"):
+        st.session_state["focus_candles"] = min(100, st.session_state["focus_candles"] + 6)
+        st.rerun()
+    if b5.button("↺ ری سیٹ"):
+        st.session_state["zoom_factor"] = 0.75
+        st.session_state["focus_candles"] = 28
+        st.rerun()
+
     z1, z2 = st.columns([2, 2])
-    focus_candles = z1.slider("کینڈل فوکس (تعداد)", min_value=15, max_value=100, value=32, step=1)
-    zoom_factor = z2.slider("عمودی زوم (اپ/ڈاؤن)", min_value=0.35, max_value=2.0, value=0.85, step=0.05)
+    focus_candles = z1.slider(
+        "کینڈل فوکس (تعداد)",
+        min_value=10,
+        max_value=100,
+        value=st.session_state["focus_candles"],
+        step=1,
+    )
+    zoom_factor = z2.slider(
+        "سائیڈ اسکیل زوم (اپ/ڈاؤن)",
+        min_value=0.2,
+        max_value=2.5,
+        value=st.session_state["zoom_factor"],
+        step=0.05,
+    )
+    st.session_state["focus_candles"] = focus_candles
+    st.session_state["zoom_factor"] = zoom_factor
 
     p1, p2, p3, p4 = st.columns([2, 2, 1, 1])
     line_price_input = p1.number_input(
@@ -956,7 +1043,9 @@ with tab_live:
     if signal_obj is not None:
         render_signal_banner(signal_obj)
 
-    render_mt5_zoom_chart(
+    render_risk_manager(signal_obj, last_close_val, kind)
+
+    render_mt5_touch_chart(
         df,
         smc,
         signal_obj,
@@ -997,3 +1086,4 @@ with tab_chart:
                 signal = analyze_image_signal(client, contents)
             if signal:
                 render_signal_banner(signal)
+                render_risk_manager(signal, 0.0, "mt5_gold")
