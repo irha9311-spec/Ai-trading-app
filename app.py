@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 st.set_page_config(page_title="AI Trading Signal Analyzer", layout="wide")
 st.title("AI Trading Signal Analyzer")
-st.caption("کرپٹو کوائنز + XAUUSDT فیوچرز + گولڈ + ڈالر/فاریکس + چارٹ امیج تجزیہ")
+st.caption("کرپٹو کوائنز + XAUUSD+ / XAUUSDT + گولڈ + ڈالر/فاریکس + چارٹ امیج تجزیہ")
 
 
 class TradeSignal(BaseModel):
@@ -30,7 +30,8 @@ MODELS = [
 ]
 
 MARKET_ASSETS = {
-    # فیوچرز / گولڈ
+    # MT5 / گولڈ / فیوچرز
+    "XAUUSD+ (MT5 Gold)": ("mt5_gold", "XAU/USD"),
     "XAUUSDT (Gold Futures)": ("futures", "XAUUSDT"),
     "PAXG/USDT (Gold Token)": ("crypto", "PAXGUSDT"),
     "XAU/USD (Gold Spot)": ("metal_fx", "XAUUSD"),
@@ -132,6 +133,40 @@ def _parse_klines_df(raw: list) -> pd.DataFrame:
     return enrich_indicators(df)
 
 
+@st.cache_data(ttl=60)
+def fetch_twelvedata_klines(
+    symbol: str, interval: str, api_key: str, outputsize: int = 120
+) -> pd.DataFrame:
+    td_interval_map = {
+        "1m": "1min",
+        "5m": "5min",
+        "15m": "15min",
+        "1h": "1h",
+        "4h": "4h",
+        "1d": "1day",
+    }
+    td_interval = td_interval_map.get(interval, "5min")
+    url = "https://api.twelvedata.com/time_series"
+    params = {
+        "symbol": symbol,
+        "interval": td_interval,
+        "outputsize": outputsize,
+        "apikey": api_key,
+    }
+    resp = requests.get(url, params=params, timeout=12)
+    resp.raise_for_status()
+    payload = resp.json()
+    values = payload.get("values")
+    if not isinstance(values, list) or not values:
+        raise ValueError(payload.get("message", "Twelve Data خالی ہے۔"))
+    df = pd.DataFrame(values)
+    df["time"] = pd.to_datetime(df["datetime"])
+    df = df.sort_values("time").reset_index(drop=True)
+    if "volume" not in df.columns:
+        df["volume"] = 0.0
+    return enrich_indicators(df)
+
+
 @st.cache_data(ttl=20)
 def fetch_binance_futures_klines(
     symbol: str, interval: str, limit: int = 120
@@ -218,6 +253,25 @@ def fetch_usd_fx_rate(currency_code: str) -> pd.DataFrame:
 
 
 def fetch_market_data(kind: str, code: str, timeframe: str) -> tuple[pd.DataFrame, str]:
+    td_key = st.secrets.get("TWELVEDATA_API_KEY")
+
+    if kind == "mt5_gold":
+        if td_key:
+            try:
+                return (
+                    fetch_twelvedata_klines("XAU/USD", timeframe, td_key, 120),
+                    "Twelve Data XAU/USD (MT5 Gold Proxy)",
+                )
+            except Exception:
+                pass
+        try:
+            return fetch_stooq_history("XAUUSD"), "Stooq XAU/USD Daily (Fallback)"
+        except Exception:
+            return (
+                fetch_binance_klines("PAXGUSDT", timeframe, limit=120),
+                "Binance PAXG Spot (Fallback)",
+            )
+
     if kind == "futures":
         try:
             return (
@@ -300,22 +354,26 @@ with tab_live:
     col_coin, col_tf, col_custom = st.columns([2, 1, 2])
     with col_coin:
         selected_label = st.selectbox(
-            "فیوچرز / کوائن / گولڈ / ڈالر منتخب کریں",
+            "MT5 / فیوچرز / کوائن / گولڈ / ڈالر منتخب کریں",
             list(MARKET_ASSETS.keys()),
             index=0,
         )
     with col_tf:
-        timeframe = st.selectbox("ٹائم فریم", TIMEFRAMES, index=2)
+        timeframe = st.selectbox("ٹائم فریم", TIMEFRAMES, index=1)
     with col_custom:
         custom_symbol = st.text_input(
-            "یا کوئی اور فیوچرز/کرپٹو سمبل لکھیں (اختیاری)",
-            placeholder="مثال: XAUUSDT, BTCUSDT, PEPEUSDT",
+            "یا کوئی اور سمبل لکھیں (اختیاری)",
+            placeholder="مثال: XAUUSD+, XAUUSDT, BTCUSDT",
         )
 
     if custom_symbol.strip():
         sym = custom_symbol.strip().upper()
-        kind = "futures" if sym.endswith("USDT") and sym.startswith("XAU") else "crypto"
-        code = sym
+        if sym.startswith("XAUUSD"):
+            kind, code = "mt5_gold", "XAU/USD"
+        elif sym.startswith("XAU") and sym.endswith("USDT"):
+            kind, code = "futures", sym
+        else:
+            kind, code = "crypto", sym
         display_name = sym
     else:
         kind, code = MARKET_ASSETS[selected_label]
