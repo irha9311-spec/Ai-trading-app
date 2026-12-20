@@ -1,5 +1,6 @@
 streamlit
 google-genai
 pydantic
-yfinance
+requests
 pandas
+plotly
