@@ -13,7 +13,9 @@ from pydantic import BaseModel
 
 st.set_page_config(page_title="AI Trading Signal Analyzer", layout="wide")
 st.title("AI Trading Signal Analyzer")
-st.caption("موبائل اسٹائل صاف کینڈل چارٹ + آٹو SMC سگنل + چارٹ امیج اینالائزر")
+st.caption(
+    "موبائل کینڈل چارٹ + آٹو SMC مارکنگ (FVG, OB, Liquidity, Sweep, BOS/CHoCH) + AI سگنل"
+)
 
 
 class TradeSignal(BaseModel):
@@ -124,80 +126,181 @@ def enrich_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def detect_smc_zones(df: pd.DataFrame) -> dict:
-    zones = {
-        "swing_high": None,
-        "swing_low": None,
+def detect_smc_engine(df: pd.DataFrame) -> dict:
+    engine = {
+        "structure": "Range / Sideways",
+        "swing_highs": [],
+        "swing_lows": [],
+        "eq_highs": [],
+        "eq_lows": [],
         "fvgs": [],
         "order_blocks": [],
-        "structure": "Range / Sideways",
+        "sweeps": [],
+        "structure_breaks": [],
     }
-    if len(df) < 10:
-        return zones
+    if len(df) < 12:
+        return engine
 
-    recent = df.tail(80).reset_index(drop=True)
-    zones["swing_high"] = float(recent["high"].max())
-    zones["swing_low"] = float(recent["low"].min())
+    recent = df.tail(70).reset_index(drop=True)
+    n = len(recent)
+    price_scale = max(float(recent["close"].mean()), 1e-9)
+    eq_tol = price_scale * 0.0008
 
-    highs = recent["high"]
-    lows = recent["low"]
-    if len(recent) > 25:
-        if highs.iloc[-1] > highs.iloc[-25:-1].max() and lows.iloc[-1] > lows.iloc[-25:-1].min():
-            zones["structure"] = "Bullish (HH / HL)"
-        elif highs.iloc[-1] < highs.iloc[-25:-1].max() and lows.iloc[-1] < lows.iloc[-25:-1].min():
-            zones["structure"] = "Bearish (LH / LL)"
-        else:
-            zones["structure"] = "Consolidation / Liquidity Build"
+    # 1. Swing Highs / Swing Lows (fractal window = 2)
+    for i in range(2, n - 2):
+        h = float(recent.loc[i, "high"])
+        l = float(recent.loc[i, "low"])
+        if (
+            h >= float(recent.loc[i - 1, "high"])
+            and h >= float(recent.loc[i - 2, "high"])
+            and h >= float(recent.loc[i + 1, "high"])
+            and h >= float(recent.loc[i + 2, "high"])
+        ):
+            engine["swing_highs"].append({"idx": i, "price": h})
+        if (
+            l <= float(recent.loc[i - 1, "low"])
+            and l <= float(recent.loc[i - 2, "low"])
+            and l <= float(recent.loc[i + 1, "low"])
+            and l <= float(recent.loc[i + 2, "low"])
+        ):
+            engine["swing_lows"].append({"idx": i, "price": l})
 
-    for i in range(2, len(recent)):
-        prev2 = recent.iloc[i - 2]
-        curr = recent.iloc[i]
-        if curr["low"] > prev2["high"]:
-            zones["fvgs"].append(
+    # 2. Equal Highs / Equal Lows (Liquidity Pools)
+    shs = engine["swing_highs"]
+    for i in range(len(shs)):
+        for j in range(i + 1, len(shs)):
+            if abs(shs[i]["price"] - shs[j]["price"]) <= eq_tol:
+                engine["eq_highs"].append(
+                    {
+                        "x0": shs[i]["idx"],
+                        "x1": n - 1,
+                        "price": (shs[i]["price"] + shs[j]["price"]) / 2,
+                    }
+                )
+                break
+
+    sls = engine["swing_lows"]
+    for i in range(len(sls)):
+        for j in range(i + 1, len(sls)):
+            if abs(sls[i]["price"] - sls[j]["price"]) <= eq_tol:
+                engine["eq_lows"].append(
+                    {
+                        "x0": sls[i]["idx"],
+                        "x1": n - 1,
+                        "price": (sls[i]["price"] + sls[j]["price"]) / 2,
+                    }
+                )
+                break
+
+    # 3. Fair Value Gaps (3-candle imbalance)
+    for i in range(2, n):
+        prev2_h = float(recent.loc[i - 2, "high"])
+        prev2_l = float(recent.loc[i - 2, "low"])
+        curr_l = float(recent.loc[i, "low"])
+        curr_h = float(recent.loc[i, "high"])
+        if curr_l > prev2_h:
+            engine["fvgs"].append(
                 {
                     "type": "Bullish FVG",
-                    "top": float(curr["low"]),
-                    "bottom": float(prev2["high"]),
-                    "idx": i,
+                    "x0": i - 1,
+                    "x1": n - 1,
+                    "bottom": prev2_h,
+                    "top": curr_l,
                 }
             )
-        elif curr["high"] < prev2["low"]:
-            zones["fvgs"].append(
+        elif curr_h < prev2_l:
+            engine["fvgs"].append(
                 {
                     "type": "Bearish FVG",
-                    "top": float(prev2["low"]),
-                    "bottom": float(curr["high"]),
-                    "idx": i,
+                    "x0": i - 1,
+                    "x1": n - 1,
+                    "bottom": curr_h,
+                    "top": prev2_l,
                 }
             )
 
-    avg_body = (recent["close"] - recent["open"]).abs().tail(20).mean() or 1e-9
-    for i in range(1, len(recent) - 1):
-        prev_c = recent.iloc[i]
-        next_c = recent.iloc[i + 1]
-        body = abs(next_c["close"] - next_c["open"])
-        if next_c["close"] > next_c["open"] and body > avg_body * 1.5 and prev_c["close"] < prev_c["open"]:
-            zones["order_blocks"].append(
+    # 4. Order Blocks (Impulse candle سے پہلے آخری مخالف کینڈل)
+    bodies = (recent["close"] - recent["open"]).abs()
+    avg_body = float(bodies.tail(25).mean()) or 1e-9
+    for i in range(1, n - 1):
+        prev_o, prev_c = float(recent.loc[i, "open"]), float(recent.loc[i, "close"])
+        next_o, next_c = float(recent.loc[i + 1, "open"]), float(recent.loc[i + 1, "close"])
+        impulse = abs(next_c - next_o)
+        if next_c > next_o and impulse > avg_body * 1.55 and prev_c < prev_o:
+            engine["order_blocks"].append(
                 {
                     "type": "Bullish OB",
-                    "top": float(prev_c["high"]),
-                    "bottom": float(prev_c["low"]),
-                    "idx": i,
+                    "x0": i,
+                    "x1": n - 1,
+                    "bottom": float(recent.loc[i, "low"]),
+                    "top": float(recent.loc[i, "high"]),
                 }
             )
-        elif next_c["close"] < next_c["open"] and body > avg_body * 1.5 and prev_c["close"] > prev_c["open"]:
-            zones["order_blocks"].append(
+        elif next_c < next_o and impulse > avg_body * 1.55 and prev_c > prev_o:
+            engine["order_blocks"].append(
                 {
                     "type": "Bearish OB",
-                    "top": float(prev_c["high"]),
-                    "bottom": float(prev_c["low"]),
-                    "idx": i,
+                    "x0": i,
+                    "x1": n - 1,
+                    "bottom": float(recent.loc[i, "low"]),
+                    "top": float(recent.loc[i, "high"]),
                 }
             )
 
-    zones["fvgs"] = zones["fvgs"][-3:]
-    zones["order_blocks"] = zones["order_blocks"][-3:]
-    return zones
+    # 5. Liquidity Sweeps (وِک سے ہائی/لو توڑ کر کلوز اندر)
+    for i in range(3, n):
+        c_h = float(recent.loc[i, "high"])
+        c_l = float(recent.loc[i, "low"])
+        c_c = float(recent.loc[i, "close"])
+        prev_highs = [s["price"] for s in shs if s["idx"] < i]
+        prev_lows = [s["price"] for s in sls if s["idx"] < i]
+        if prev_highs:
+            ref_h = max(prev_highs[-2:])
+            if c_h > ref_h and c_c < ref_h:
+                engine["sweeps"].append(
+                    {"type": "BUY-SIDE SWEEP", "idx": i, "price": c_h, "dir": "down"}
+                )
+        if prev_lows:
+            ref_l = min(prev_lows[-2:])
+            if c_l < ref_l and c_c > ref_l:
+                engine["sweeps"].append(
+                    {"type": "SELL-SIDE SWEEP", "idx": i, "price": c_l, "dir": "up"}
+                )
+
+    # 6. Market Structure Breaks (BOS / CHoCH)
+    trend = "range"
+    last_sh = shs[-2]["price"] if len(shs) >= 2 else None
+    last_sl = sls[-2]["price"] if len(sls) >= 2 else None
+    for i in range(4, n):
+        c_close = float(recent.loc[i, "close"])
+        prev_close = float(recent.loc[i - 1, "close"])
+        if last_sh is not None and prev_close <= last_sh < c_close:
+            tag = "CHoCH" if trend == "bear" else "BOS"
+            engine["structure_breaks"].append(
+                {"label": f"Bull {tag}", "idx": i, "price": last_sh, "dir": "up"}
+            )
+            trend = "bull"
+        elif last_sl is not None and prev_close >= last_sl > c_close:
+            tag = "CHoCH" if trend == "bull" else "BOS"
+            engine["structure_breaks"].append(
+                {"label": f"Bear {tag}", "idx": i, "price": last_sl, "dir": "down"}
+            )
+            trend = "bear"
+
+    if trend == "bull":
+        engine["structure"] = "Bullish (BOS / CHoCH)"
+    elif trend == "bear":
+        engine["structure"] = "Bearish (BOS / CHoCH)"
+
+    engine["swing_highs"] = engine["swing_highs"][-4:]
+    engine["swing_lows"] = engine["swing_lows"][-4:]
+    engine["eq_highs"] = engine["eq_highs"][-2:]
+    engine["eq_lows"] = engine["eq_lows"][-2:]
+    engine["fvgs"] = engine["fvgs"][-4:]
+    engine["order_blocks"] = engine["order_blocks"][-4:]
+    engine["sweeps"] = engine["sweeps"][-4:]
+    engine["structure_breaks"] = engine["structure_breaks"][-4:]
+    return engine
 
 
 def _parse_klines_df(raw: list) -> pd.DataFrame:
@@ -391,20 +494,23 @@ def fetch_market_data(kind: str, code: str, timeframe: str) -> tuple[pd.DataFram
     raise ValueError("نامعلوم مارکیٹ قسم۔")
 
 
-def render_mobile_candle_chart(
+def render_smc_mobile_chart(
     df: pd.DataFrame,
     smc: dict,
     signal_obj,
     display_name: str,
     timeframe: str,
-    show_smc_overlay: bool,
+    layers: dict,
 ):
     if len(df) <= 1:
         st.info("اس جوڑے کے لیے صرف اسپاٹ ریٹ دستیاب ہے، کینڈل چارٹ نہیں۔")
         return
 
-    view_df = df.tail(28).reset_index(drop=True)
-    x_idx = list(range(len(view_df)))
+    window_size = 70
+    offset = max(0, len(df) - window_size)
+    view_df = df.tail(window_size).reset_index(drop=True)
+    n = len(view_df)
+    x_idx = list(range(n))
     x_labels = view_df["time"].dt.strftime("%H:%M").tolist()
 
     last_row = view_df.iloc[-1]
@@ -435,53 +541,168 @@ def render_mobile_candle_chart(
                 decreasing_line_color="#e5484d",
                 increasing_fillcolor="#22b573",
                 decreasing_fillcolor="#e5484d",
-                whiskerwidth=0.2,
+                whiskerwidth=0.22,
                 showlegend=False,
             )
         ]
     )
 
-    # موجودہ قیمت کی لکیر
-    fig.add_hline(
-        y=last_close,
-        line_dash="dot",
-        line_width=1,
-        line_color=price_color,
-    )
-
-    if show_smc_overlay:
-        last_x = len(view_df) - 1
+    # FVG باکسز
+    if layers.get("fvg", True):
         for fvg in smc.get("fvgs", []):
+            x0 = max(0, fvg["x0"] - offset)
+            x1 = min(n - 1, fvg["x1"] - offset)
+            if x1 <= x0:
+                continue
             is_bull = "Bullish" in fvg["type"]
             fig.add_shape(
                 type="rect",
-                x0=max(0, last_x - 10),
-                x1=last_x,
+                x0=x0,
+                x1=x1,
                 y0=fvg["bottom"],
                 y1=fvg["top"],
                 fillcolor="rgba(34, 181, 115, 0.16)" if is_bull else "rgba(229, 72, 77, 0.16)",
                 line=dict(width=0),
             )
+            fig.add_annotation(
+                x=x1,
+                y=(fvg["top"] + fvg["bottom"]) / 2,
+                text="FVG",
+                xanchor="left",
+                showarrow=False,
+                font=dict(size=9, color="#6ee7b7" if is_bull else "#fca5a5"),
+            )
 
-        if signal_obj is not None:
-            for label, val, col in [
-                ("ENTRY", parse_price(signal_obj.entry_price), "#38bdf8"),
-                ("SL", parse_price(signal_obj.stop_loss), "#fb7185"),
-                ("TP", parse_price(signal_obj.take_profit), "#4ade80"),
-            ]:
-                if val is not None:
-                    fig.add_hline(
-                        y=val,
-                        line_dash="dash",
-                        line_width=1.2,
-                        line_color=col,
-                        annotation_text=label,
-                        annotation_position="top left",
-                    )
+    # Order Block باکسز
+    if layers.get("ob", True):
+        for ob in smc.get("order_blocks", []):
+            x0 = max(0, ob["x0"] - offset)
+            x1 = min(n - 1, ob["x1"] - offset)
+            if x1 <= x0:
+                continue
+            is_bull = "Bullish" in ob["type"]
+            fig.add_shape(
+                type="rect",
+                x0=x0,
+                x1=x1,
+                y0=ob["bottom"],
+                y1=ob["top"],
+                fillcolor="rgba(56, 189, 248, 0.11)" if is_bull else "rgba(251, 146, 60, 0.12)",
+                line=dict(width=1, dash="dot", color="#38bdf8" if is_bull else "#fb923c"),
+            )
+            fig.add_annotation(
+                x=x0,
+                y=ob["top"] if is_bull else ob["bottom"],
+                text="OB",
+                xanchor="left",
+                yanchor="bottom" if is_bull else "top",
+                showarrow=False,
+                font=dict(size=9, color="#7dd3fc" if is_bull else "#fdba74"),
+            )
 
-    # دائیں طرف موجودہ قیمت کا بیج[span_2](start_span)[span_2](end_span)
+    # Liquidity (EQH / EQL)
+    if layers.get("liq", True):
+        for eq in smc.get("eq_highs", []):
+            x0 = max(0, eq["x0"] - offset)
+            fig.add_shape(
+                type="line",
+                x0=x0,
+                x1=n - 1,
+                y0=eq["price"],
+                y1=eq["price"],
+                line=dict(width=1, dash="dash", color="rgba(250, 204, 21, 0.65)"),
+            )
+            fig.add_annotation(
+                x=x0,
+                y=eq["price"],
+                text="EQH",
+                xanchor="left",
+                yanchor="bottom",
+                showarrow=False,
+                font=dict(size=9, color="#fde047"),
+            )
+        for eq in smc.get("eq_lows", []):
+            x0 = max(0, eq["x0"] - offset)
+            fig.add_shape(
+                type="line",
+                x0=x0,
+                x1=n - 1,
+                y0=eq["price"],
+                y1=eq["price"],
+                line=dict(width=1, dash="dash", color="rgba(167, 139, 250, 0.65)"),
+            )
+            fig.add_annotation(
+                x=x0,
+                y=eq["price"],
+                text="EQL",
+                xanchor="left",
+                yanchor="top",
+                showarrow=False,
+                font=dict(size=9, color="#c4b5fd"),
+            )
+
+    # Liquidity Sweeps
+    if layers.get("sweep", True) and smc.get("sweeps"):
+        sw_x = [max(0, s["idx"] - offset) for s in smc["sweeps"]]
+        sw_y = [s["price"] for s in smc["sweeps"]]
+        sw_txt = ["SWEEP" for _ in smc["sweeps"]]
+        fig.add_trace(
+            go.Scatter(
+                x=sw_x,
+                y=sw_y,
+                mode="markers+text",
+                text=sw_txt,
+                textposition="top center",
+                textfont=dict(size=9, color="#facc15"),
+                marker=dict(symbol="diamond", size=7, color="#facc15"),
+                showlegend=False,
+            )
+        )
+
+    # BOS / CHoCH
+    if layers.get("bos", True):
+        for br in smc.get("structure_breaks", []):
+            bx = max(0, br["idx"] - offset)
+            is_up = br["dir"] == "up"
+            fig.add_shape(
+                type="line",
+                x0=max(0, bx - 6),
+                x1=bx,
+                y0=br["price"],
+                y1=br["price"],
+                line=dict(width=1, dash="solid", color="#34d399" if is_up else "#f87171"),
+            )
+            fig.add_annotation(
+                x=bx,
+                y=br["price"],
+                text=br["label"],
+                xanchor="right",
+                yanchor="bottom" if is_up else "top",
+                showarrow=False,
+                font=dict(size=9, color="#6ee7b7" if is_up else "#fca5a5"),
+            )
+
+    # Entry / SL / TP
+    if layers.get("levels", True) and signal_obj is not None:
+        for label, val, col in [
+            ("ENTRY", parse_price(signal_obj.entry_price), "#38bdf8"),
+            ("SL", parse_price(signal_obj.stop_loss), "#fb7185"),
+            ("TP", parse_price(signal_obj.take_profit), "#4ade80"),
+        ]:
+            if val is not None:
+                fig.add_hline(
+                    y=val,
+                    line_dash="dash",
+                    line_width=1.2,
+                    line_color=col,
+                    annotation_text=label,
+                    annotation_position="top left",
+                )
+
+    # موجودہ قیمت کی لکیر + بیج
+    fig.add_hline(y=last_close, line_dash="dot", line_width=1, line_color=price_color)
     fig.add_annotation(
-        x=len(view_df) - 1,
+        x=n - 1,
         y=last_close,
         xref="x",
         yref="y",
@@ -494,16 +715,16 @@ def render_mobile_candle_chart(
         borderpad=3,
     )
 
-    tick_step = max(1, len(view_df) // 4)
+    tick_step = max(1, n // 5)
     tick_vals = x_idx[::tick_step]
     tick_text = [x_labels[i] for i in tick_vals]
 
     fig.update_layout(
         xaxis_rangeslider_visible=False,
-        height=620,
+        height=640,
         paper_bgcolor="#111318",
         plot_bgcolor="#111318",
-        margin=dict(l=4, r=76, t=8, b=34),
+        margin=dict(l=4, r=78, t=10, b=34),
         showlegend=False,
         hovermode=False,
     )
@@ -587,7 +808,7 @@ if not api_key:
 
 client = genai.Client(api_key=api_key)
 
-tab_live, tab_chart = st.tabs(["📡 صاف کینڈل چارٹ و سگنل", "🖼️ چارٹ امیج اینالائزر"])
+tab_live, tab_chart = st.tabs(["📡 آٹو SMC کینڈل چارٹ", "🖼️ چارٹ امیج اینالائزر"])
 
 with tab_live:
     col_coin, col_tf, col_custom = st.columns([2, 1, 2])
@@ -614,11 +835,20 @@ with tab_live:
         kind, code = MARKET_ASSETS[selected_label]
         display_name = selected_label
 
-    c_auto, c_overlay, c_refresh, c_reai = st.columns([2, 2, 1, 1])
+    c_auto, c_refresh, c_reai = st.columns([2, 1, 1])
     auto_refresh = c_auto.toggle("آٹو اپ ڈیٹ (30s)", value=False)
-    show_smc_overlay = c_overlay.toggle("SMC اوورلے", value=False)
     manual_refresh = c_refresh.button("ریفریش")
     force_ai = c_reai.button("دوبارہ AI", type="primary")
+
+    l1, l2, l3, l4, l5, l6 = st.columns(6)
+    layers = {
+        "fvg": l1.checkbox("FVG", value=True),
+        "ob": l2.checkbox("Order Block", value=True),
+        "liq": l3.checkbox("EQH/EQL", value=True),
+        "sweep": l4.checkbox("Sweeps", value=True),
+        "bos": l5.checkbox("BOS/CHoCH", value=True),
+        "levels": l6.checkbox("SL/TP", value=True),
+    }
 
     try:
         df, source_name = fetch_market_data(kind, code, timeframe)
@@ -626,7 +856,7 @@ with tab_live:
         st.error(f"ڈیٹا لوڈ نہیں ہو سکا: {e}")
         st.stop()
 
-    smc = detect_smc_zones(df)
+    smc = detect_smc_engine(df)
     last_row = df.iloc[-1]
     candle_bucket = str(last_row["time"])
     analysis_key = f"{kind}:{code}:{timeframe}:{candle_bucket}"
@@ -643,8 +873,9 @@ with tab_live:
 
     prompt_text = (
         f"آپ ایک SMC ٹریڈنگ تجزیہ کار ہیں۔ {display_name} ({timeframe}, سورس: {source_name}) "
-        f"کا تجزیہ کریں۔ Structure: {smc['structure']}, Swing High: {smc['swing_high']}, "
-        f"Swing Low: {smc['swing_low']}, FVGs: {len(smc['fvgs'])}, OBs: {len(smc['order_blocks'])}. "
+        f"کا تجزیہ کریں۔ Structure: {smc['structure']}, FVGs: {len(smc['fvgs'])}, "
+        f"OBs: {len(smc['order_blocks'])}, Sweeps: {len(smc['sweeps'])}, "
+        f"Breaks: {len(smc['structure_breaks'])}. "
         f"BUY، SELL یا WAIT، entry_price، stop_loss، take_profit، risk_reward، "
         f"market_structure، liquidity_zone، fvg_zone، order_block اور مختصر reason (اردو) دیں۔\n"
         f"ڈیٹا: {recent_rows}"
@@ -652,23 +883,16 @@ with tab_live:
 
     signal_obj = None
     try:
-        with st.spinner("چارٹ اور SMC زونز کا خودکار تجزیہ ہو رہا ہے..."):
+        with st.spinner("چارٹ اور SMC اسٹریٹجیز کا خودکار تجزیہ ہو رہا ہے..."):
             signal_dict = cached_ai_analysis(analysis_key, api_key, prompt_text)
             signal_obj = TradeSignal.model_validate(signal_dict)
     except Exception:
-        st.warning("AI سگنل عارضی طور پر دستیاب نہیں ہے؛ چارٹ نیچے موجود ہے۔")
+        st.warning("AI سگنل عارضی طور پر دستیاب نہیں ہے؛ SMC چارٹ نیچے موجود ہے۔")
 
     if signal_obj is not None:
         render_signal_banner(signal_obj)
 
-    render_mobile_candle_chart(
-        df,
-        smc,
-        signal_obj,
-        display_name,
-        timeframe,
-        show_smc_overlay,
-    )
+    render_smc_mobile_chart(df, smc, signal_obj, display_name, timeframe, layers)
 
     if manual_refresh:
         st.rerun()
