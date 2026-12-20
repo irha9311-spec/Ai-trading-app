@@ -1,4 +1,4 @@
 streamlit
-y finance
+yfinance
 Google-genai
 pandas
