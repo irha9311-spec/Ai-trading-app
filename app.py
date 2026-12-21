@@ -14,7 +14,7 @@ from pydantic import BaseModel
 st.set_page_config(page_title="AI Trading Signal Analyzer", layout="wide")
 st.title("AI Trading Signal Analyzer")
 st.caption(
-    "3-TP رسک مینجمنٹ + MT5 زوم چارٹ + مکمل پرائس اسکیل + آٹو SMC مارکنگ + AI سگنل"
+    "تیز لائیو فیڈ + 3-TP رسک مینجمنٹ + MT5 زوم چارٹ + آٹو SMC مارکنگ + AI سگنل"
 )
 
 st.markdown(
@@ -47,8 +47,8 @@ class TradeSignal(BaseModel):
 
 
 MODELS = [
-    "gemini-3.5-flash-lite",
     "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
     "gemini-flash-latest",
 ]
 
@@ -112,7 +112,9 @@ def format_price(price: float) -> str:
     return f"{price:.{price_decimals(price)}f}"
 
 
-def compute_three_tps(signal_obj: TradeSignal, last_close: float) -> tuple[float | None, float | None, float | None]:
+def compute_three_tps(
+    signal_obj: TradeSignal, last_close: float
+) -> tuple[float | None, float | None, float | None]:
     entry = parse_price(signal_obj.entry_price) or last_close
     sl = parse_price(signal_obj.stop_loss)
 
@@ -122,7 +124,13 @@ def compute_three_tps(signal_obj: TradeSignal, last_close: float) -> tuple[float
 
     if sl is not None and entry != sl:
         risk_dist = abs(entry - sl)
-        direction = 1.0 if signal_obj.decision == "BUY" else -1.0 if signal_obj.decision == "SELL" else (1.0 if entry > sl else -1.0)
+        direction = (
+            1.0
+            if signal_obj.decision == "BUY"
+            else -1.0
+            if signal_obj.decision == "SELL"
+            else (1.0 if entry > sl else -1.0)
+        )
         if tp3 is None:
             tp3 = entry + direction * risk_dist * 3.0
         if tp2 is None:
@@ -148,7 +156,7 @@ def generate_with_fallback(client, contents, config=None):
                 )
             except errors.ServerError as e:
                 last_error = e
-                time.sleep(2 * (attempt + 1))
+                time.sleep(1.5 * (attempt + 1))
             except errors.ClientError as e:
                 if getattr(e, "code", None) == 404 or "404" in str(e):
                     last_error = e
@@ -375,7 +383,7 @@ def _parse_klines_df(raw: list) -> pd.DataFrame:
     return enrich_indicators(df)
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=15)
 def fetch_twelvedata_klines(
     symbol: str, interval: str, api_key: str, outputsize: int = 120
 ) -> pd.DataFrame:
@@ -409,7 +417,7 @@ def fetch_twelvedata_klines(
     return enrich_indicators(df)
 
 
-@st.cache_data(ttl=20)
+@st.cache_data(ttl=10)
 def fetch_binance_futures_klines(
     symbol: str, interval: str, limit: int = 120
 ) -> pd.DataFrame:
@@ -421,7 +429,7 @@ def fetch_binance_futures_klines(
     return _parse_klines_df(resp.json())
 
 
-@st.cache_data(ttl=20)
+@st.cache_data(ttl=10)
 def fetch_binance_klines(symbol: str, interval: str, limit: int = 120) -> pd.DataFrame:
     symbol = symbol.strip().upper()
     endpoints = [
@@ -491,54 +499,64 @@ def fetch_usd_fx_rate(currency_code: str) -> pd.DataFrame:
     return enrich_indicators(df)
 
 
-def fetch_market_data(kind: str, code: str, timeframe: str) -> tuple[pd.DataFrame, str]:
+def fetch_market_data(
+    kind: str, code: str, timeframe: str
+) -> tuple[pd.DataFrame, str, bool]:
+    """واپسی: (df, source_name, is_fallback_warning)"""
     td_key = st.secrets.get("TWELVEDATA_API_KEY")
     if kind == "mt5_gold":
         if td_key:
             try:
                 return (
                     fetch_twelvedata_klines("XAU/USD", timeframe, td_key, 120),
-                    "Twelve Data XAU/USD (MT5 Gold Proxy)",
+                    "Twelve Data XAU/USD (Live)",
+                    False,
                 )
             except Exception:
                 pass
         try:
-            return fetch_stooq_history("XAUUSD"), "Stooq XAU/USD Daily (Fallback)"
-        except Exception:
             return (
                 fetch_binance_klines("PAXGUSDT", timeframe, limit=120),
-                "Binance PAXG Spot (Fallback)",
+                "Binance PAXG/USDT (Gold Proxy Fallback)",
+                True,
+            )
+        except Exception:
+            return (
+                fetch_stooq_history("XAUUSD"),
+                "Stooq XAU/USD Daily (Delayed Fallback)",
+                True,
             )
     if kind == "futures":
         try:
             return (
                 fetch_binance_futures_klines(code, timeframe, limit=120),
-                "Binance Futures Klines",
+                "Binance Futures (Live)",
+                False,
             )
         except Exception:
             if code == "XAUUSDT":
-                try:
-                    return (
-                        fetch_binance_klines("PAXGUSDT", timeframe, limit=120),
-                        "Binance PAXG Spot (XAUUSDT Fallback)",
-                    )
-                except Exception:
-                    return fetch_stooq_history("XAUUSD"), "Stooq XAU/USD (Fallback)"
-            raise
-    if kind == "crypto":
-        return fetch_binance_klines(code, timeframe, limit=120), "Binance Live Klines"
-    if kind == "metal_fx":
-        try:
-            return fetch_stooq_history(code), "Stooq Daily Market Data"
-        except Exception:
-            if code == "XAUUSD":
                 return (
                     fetch_binance_klines("PAXGUSDT", timeframe, limit=120),
-                    "Binance PAXG (Gold Proxy)",
+                    "Binance PAXG Spot (XAUUSDT Fallback)",
+                    True,
                 )
             raise
+    if kind == "crypto":
+        return fetch_binance_klines(code, timeframe, limit=120), "Binance Spot (Live)", False
+    if kind == "metal_fx":
+        if td_key and code in ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "USDCAD"):
+            pair = f"{code[:3]}/{code[3:]}"
+            try:
+                return (
+                    fetch_twelvedata_klines(pair, timeframe, td_key, 120),
+                    f"Twelve Data {pair} (Live)",
+                    False,
+                )
+            except Exception:
+                pass
+        return fetch_stooq_history(code), "Stooq Daily (Delayed)", True
     if kind == "fx_rate":
-        return fetch_usd_fx_rate(code), "Open ER-API (USD Spot)"
+        return fetch_usd_fx_rate(code), "Open ER-API (USD Spot)", False
     raise ValueError("نامعلوم مارکیٹ قسم۔")
 
 
@@ -567,7 +585,6 @@ def render_risk_manager(signal_obj, last_close: float, kind: str):
     sl_dist = abs(entry_val - sl_val) if (entry_val is not None and sl_val is not None) else 0.0
     est_lots = (risk_amount / (sl_dist * contract_size)) if sl_dist > 0 else 0.0
 
-    # 3 حصوں میں تقسیم: 40% TP1، 35% TP2، 25% TP3
     weights = (0.40, 0.35, 0.25)
     tp_vals = [tp1, tp2, tp3]
     tp_profits = []
@@ -905,13 +922,28 @@ def render_mt5_touch_chart(
 
 
 def render_signal_banner(signal: TradeSignal, last_close: float):
+    entry_v = parse_price(signal.entry_price)
+    if entry_v is not None and last_close > 0:
+        drift_pct = abs(entry_v - last_close) / last_close * 100.0
+        if drift_pct > 1.5:
+            st.error(
+                f"⚠️ تنبیہ: AI کا Entry ({format_price(entry_v)}) موجودہ قیمت ({format_price(last_close)}) سے "
+                f"{drift_pct:.2f}% دور ہے۔ نیچے **دوبارہ AI** بٹن دبائیں یا ڈیٹا فیڈ چیک کریں۔"
+            )
+
     tp1, tp2, tp3 = compute_three_tps(signal, last_close)
     st.markdown(f"### فیصلہ: **{signal.decision}**")
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Entry Price", signal.entry_price)
     c2.metric("Stop Loss (SL)", signal.stop_loss)
-    c3.metric("TP1 / TP2", f"{format_price(tp1) if tp1 else signal.tp1} / {format_price(tp2) if tp2 else signal.tp2}")
-    c4.metric("TP3 (Final) & R:R", f"{format_price(tp3) if tp3 else signal.take_profit} ({signal.risk_reward})")
+    c3.metric(
+        "TP1 / TP2",
+        f"{format_price(tp1) if tp1 else signal.tp1} / {format_price(tp2) if tp2 else signal.tp2}",
+    )
+    c4.metric(
+        "TP3 (Final) & R:R",
+        f"{format_price(tp3) if tp3 else signal.take_profit} ({signal.risk_reward})",
+    )
 
     with st.expander("SMC تفصیلات اور وجہ دیکھیں"):
         s1, s2, s3, s4 = st.columns(4)
@@ -923,7 +955,7 @@ def render_signal_banner(signal: TradeSignal, last_close: float):
         st.caption("نوٹ: یہ صرف خودکار تجزیہ ہے، مالی مشورہ نہیں۔")
 
 
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=45)
 def cached_ai_analysis(cache_key: str, api_key: str, prompt_text: str) -> dict:
     client = genai.Client(api_key=api_key)
     config = types.GenerateContentConfig(
@@ -997,7 +1029,7 @@ with tab_live:
         display_name = selected_label
 
     c_auto, c_refresh, c_reai = st.columns([2, 1, 1])
-    auto_refresh = c_auto.toggle("آٹو اپ ڈیٹ (30s)", value=False)
+    auto_refresh = c_auto.toggle("آٹو اپ ڈیٹ (15s)", value=False)
     manual_refresh = c_refresh.button("ریفریش")
     force_ai = c_reai.button("دوبارہ AI", type="primary")
 
@@ -1012,13 +1044,25 @@ with tab_live:
     }
 
     try:
-        df, source_name = fetch_market_data(kind, code, timeframe)
+        df, source_name, is_fallback = fetch_market_data(kind, code, timeframe)
     except Exception as e:
         st.error(f"ڈیٹا لوڈ نہیں ہو سکا: {e}")
         st.stop()
 
-    last_close_val = float(df.iloc[-1]["close"])
+    last_row = df.iloc[-1]
+    last_close_val = float(last_row["close"])
+    last_time_str = str(last_row["time"])
     dec = price_decimals(last_close_val)
+
+    if is_fallback:
+        st.warning(
+            f"⚠️ **{source_name}** چل رہا ہے (آخری کینڈل: `{last_time_str}` | قیمت: `{last_close_val:.{dec}f}`)۔ "
+            "MT5 کے `XAUUSD+` سے بالکل برابر قیمت کے لیے Streamlit Secrets میں درست `TWELVEDATA_API_KEY` لگائیں۔"
+        )
+    else:
+        st.caption(
+            f"🟢 **لائیو فیڈ:** {source_name}  |  آخری کینڈل: `{last_time_str}`  |  موجودہ قیمت: `{last_close_val:.{dec}f}`"
+        )
 
     b1, b2, b3, b4, b5 = st.columns(5)
     if b1.button("↕ پھیلائیں"):
@@ -1080,23 +1124,27 @@ with tab_live:
             st.rerun()
 
     smc = detect_smc_engine(df)
-    last_row = df.iloc[-1]
-    candle_bucket = str(last_row["time"])
-    analysis_key = f"{kind}:{code}:{timeframe}:{candle_bucket}"
+    price_bucket = round(last_close_val, 1 if last_close_val >= 100 else 3)
+    analysis_key = f"{kind}:{code}:{timeframe}:{last_time_str}:{price_bucket}"
     if force_ai:
         cached_ai_analysis.clear()
-        analysis_key = f"{analysis_key}:{int(time.time() // 5)}"
+        st.cache_data.clear()
+        analysis_key = f"{analysis_key}:{int(time.time())}"
 
+    recent_df = df.tail(25)
+    recent_low = float(recent_df["low"].min())
+    recent_high = float(recent_df["high"].max())
     recent_rows = (
-        df[["time", "open", "high", "low", "close", "volume", "ema_20", "ema_50", "rsi_14"]]
-        .tail(25)
+        recent_df[["time", "open", "high", "low", "close", "volume", "ema_20", "ema_50", "rsi_14"]]
         .assign(time=lambda x: x["time"].astype(str))
         .to_dict(orient="records")
     )
 
     prompt_text = (
-        f"آپ ایک SMC ٹریڈنگ تجزیہ کار ہیں۔ {display_name} ({timeframe}, سورس: {source_name}) "
-        f"کا تجزیہ کریں۔ Structure: {smc['structure']}, FVGs: {len(smc['fvgs'])}, "
+        f"آپ ایک SMC ٹریڈنگ تجزیہ کار ہیں۔ {display_name} ({timeframe}, سورس: {source_name}) کا تجزیہ کریں۔\n"
+        f"لازمی: موجودہ لائیو قیمت {last_close_val:.{dec}f} ہے اور حالیہ رینج {recent_low:.{dec}f} سے {recent_high:.{dec}f} ہے۔ "
+        f"entry_price لازماً موجودہ قیمت {last_close_val:.{dec}f} کے قریب دیں، پرانے نیچے یا اوپر کے دور لیول ہرگز نہ دیں۔\n"
+        f"Structure: {smc['structure']}, FVGs: {len(smc['fvgs'])}, "
         f"OBs: {len(smc['order_blocks'])}, Sweeps: {len(smc['sweeps'])}, "
         f"Breaks: {len(smc['structure_breaks'])}. "
         f"BUY، SELL یا WAIT، entry_price، stop_loss، tp1، tp2، tp3 (فائنل TP)، take_profit (tp3 کے برابر)، "
@@ -1106,7 +1154,7 @@ with tab_live:
 
     signal_obj = None
     try:
-        with st.spinner("چارٹ اور SMC اسٹریٹجیز کا خودکار تجزیہ ہو رہا ہے..."):
+        with st.spinner("لائیو قیمت اور SMC اسٹریٹجیز کا تجزیہ ہو رہا ہے..."):
             signal_dict = cached_ai_analysis(analysis_key, api_key, prompt_text)
             signal_obj = TradeSignal.model_validate(signal_dict)
     except Exception:
@@ -1132,10 +1180,11 @@ with tab_live:
     )
 
     if manual_refresh:
+        st.cache_data.clear()
         st.rerun()
 
     if auto_refresh:
-        time.sleep(30)
+        time.sleep(15)
         st.rerun()
 
 with tab_chart:
