@@ -176,8 +176,9 @@ def compute_three_tps(
     return tp1, tp2, tp3
 
 
-def align_signal_to_live_price(signal: TradeSignal, last_close: float, max_drift_pct: float = 1.5) -> tuple[TradeSignal, bool]:
-    """اگر AI پرانے ڈیپ پر Entry دے دے تو اسے موجودہ لائیو قیمت کے مطابق شفٹ کرتا ہے"""
+def align_signal_to_live_price(
+    signal: TradeSignal, last_close: float, max_drift_pct: float = 1.5
+) -> tuple[TradeSignal, bool]:
     if last_close <= 0:
         return signal, False
     entry_v = parse_price(signal.entry_price)
@@ -606,40 +607,57 @@ def render_mt5_touch_chart(
             x0, x1 = max(0, fvg["x0"] - offset), min(n - 1, fvg["x1"] - offset)
             if x1 > x0:
                 is_bull = "Bullish" in fvg["type"]
-                fig.add_shape(type="rect", x0=x0, x1=x1, y0=fvg["bottom"], y1=fvg["top"],
-                              fillcolor="rgba(34,181,115,0.16)" if is_bull else "rgba(229,72,77,0.16)", line=dict(width=0))
+                fig.add_shape(
+                    type="rect", x0=x0, x1=x1, y0=fvg["bottom"], y1=fvg["top"],
+                    fillcolor="rgba(34,181,115,0.16)" if is_bull else "rgba(229,72,77,0.16)",
+                    line=dict(width=0),
+                )
 
     if layers.get("ob", True):
         for ob in smc.get("order_blocks", []):
             x0, x1 = max(0, ob["x0"] - offset), min(n - 1, ob["x1"] - offset)
             if x1 > x0:
                 is_bull = "Bullish" in ob["type"]
-                fig.add_shape(type="rect", x0=x0, x1=x1, y0=ob["bottom"], y1=ob["top"],
-                              fillcolor="rgba(56,189,248,0.11)" if is_bull else "rgba(251,146,60,0.12)",
-                              line=dict(width=1, dash="dot", color="#38bdf8" if is_bull else "#fb923c"))
+                fig.add_shape(
+                    type="rect", x0=x0, x1=x1, y0=ob["bottom"], y1=ob["top"],
+                    fillcolor="rgba(56,189,248,0.11)" if is_bull else "rgba(251,146,60,0.12)",
+                    line=dict(width=1, dash="dot", color="#38bdf8" if is_bull else "#fb923c"),
+                )
 
     if layers.get("liq", True):
         for eq in smc.get("eq_highs", []):
-            fig.add_shape(type="line", x0=max(0, eq["x0"] - offset), x1=n - 1, y0=eq["price"], y1=eq["price"],
-                          line=dict(width=1, dash="dash", color="rgba(250,204,21,0.65)"))
+            fig.add_shape(
+                type="line", x0=max(0, eq["x0"] - offset), x1=n - 1, y0=eq["price"], y1=eq["price"],
+                line=dict(width=1, dash="dash", color="rgba(250,204,21,0.65)"),
+            )
         for eq in smc.get("eq_lows", []):
-            fig.add_shape(type="line", x0=max(0, eq["x0"] - offset), x1=n - 1, y0=eq["price"], y1=eq["price"],
-                          line=dict(width=1, dash="dash", color="rgba(167,139,250,0.65)"))
+            fig.add_shape(
+                type="line", x0=max(0, eq["x0"] - offset), x1=n - 1, y0=eq["price"], y1=eq["price"],
+                line=dict(width=1, dash="dash", color="rgba(167,139,250,0.65)"),
+            )
 
     if layers.get("sweep", True) and smc.get("sweeps"):
-        fig.add_trace(go.Scatter(
-            x=[max(0, s["idx"] - offset) for s in smc["sweeps"]],
-            y=[s["price"] for s in smc["sweeps"]],
-            mode="markers+text", text=["SWEEP" for _ in smc["sweeps"]], textposition="top center",
-            textfont=dict(size=9, color="#facc15"), marker=dict(symbol="diamond", size=7, color="#facc15"), showlegend=False,
-        ))
+        fig.add_trace(
+            go.Scatter(
+                x=[max(0, s["idx"] - offset) for s in smc["sweeps"]],
+                y=[s["price"] for s in smc["sweeps"]],
+                mode="markers+text",
+                text=["SWEEP" for _ in smc["sweeps"]],
+                textposition="top center",
+                textfont=dict(size=9, color="#facc15"),
+                marker=dict(symbol="diamond", size=7, color="#facc15"),
+                showlegend=False,
+            )
+        )
 
     if layers.get("bos", True):
         for br in smc.get("structure_breaks", []):
             bx = max(0, br["idx"] - offset)
             is_up = br["dir"] == "up"
-            fig.add_shape(type="line", x0=max(0, bx - 6), x1=bx, y0=br["price"], y1=br["price"],
-                          line=dict(width=1, dash="solid", color="#34d399" if is_up else "#f87171"))
+            fig.add_shape(
+                type="line", x0=max(0, bx - 6), x1=bx, y0=br["price"], y1=br["price"],
+                line=dict(width=1, dash="solid", color="#34d399" if is_up else "#f87171"),
+            )
 
     if layers.get("levels", True) and signal_obj is not None:
         entry_v = parse_price(signal_obj.entry_price)
@@ -654,22 +672,30 @@ def render_mt5_touch_chart(
             (f"TP3 ({price_to_pips(entry_v, tp3_v, pip_size):.1f}p)", tp3_v, "#16a34a"),
         ]:
             if val is not None:
-                fig.add_hline(y=val, line_dash="dash", line_width=1.2, line_color=col,
-                              annotation_text=f"{label} {val:.{dec}f}", annotation_position="top left")
+                fig.add_hline(
+                    y=val, line_dash="dash", line_width=1.2, line_color=col,
+                    annotation_text=f"{label} {val:.{dec}f}", annotation_position="top left",
+                )
 
     for line_item in custom_lines:
         p = line_item["price"]
-        fig.add_hline(y=p, line_dash="solid", line_width=1.6, line_color=line_item.get("color", "#f59e0b"),
-                      annotation_text=line_item.get("label") or f"{p:.{dec}f}", annotation_position="right")
+        fig.add_hline(
+            y=p, line_dash="solid", line_width=1.6, line_color=line_item.get("color", "#f59e0b"),
+            annotation_text=line_item.get("label") or f"{p:.{dec}f}", annotation_position="right",
+        )
 
     fig.add_hline(y=last_close, line_dash="dot", line_width=1, line_color=price_color)
-    fig.add_annotation(x=n - 1, y=last_close, xref="x", yref="y", text=f"{last_close:.{dec}f}",
-                       xanchor="left", xshift=6, showarrow=False, bgcolor=price_color, font=dict(color="#fff", size=11), borderpad=3)
+    fig.add_annotation(
+        x=n - 1, y=last_close, xref="x", yref="y", text=f"{last_close:.{dec}f}",
+        xanchor="left", xshift=6, showarrow=False, bgcolor=price_color,
+        font=dict(color="#fff", size=11), borderpad=3,
+    )
 
     y_axis_cfg = dict(
         side="right", automargin=True, tickformat=f".{dec}f", showgrid=True,
         gridcolor="rgba(255,255,255,0.06)", tickfont=dict(color="#e2e8f0", size=11),
-        showspikes=True, spikemode="across", spikesnap="cursor", spikecolor="rgba(255,255,255,0.28)", spikethickness=1, fixedrange=False,
+        showspikes=True, spikemode="across", spikesnap="cursor",
+        spikecolor="rgba(255,255,255,0.28)", spikethickness=1, fixedrange=False,
     )
     if zoom_factor is not None:
         y_mid = (float(view_df["low"].min()) + float(view_df["high"].max())) / 2
@@ -686,10 +712,14 @@ def render_mt5_touch_chart(
     fig.update_xaxes(
         tickmode="array", tickvals=tick_vals, ticktext=[x_labels[i] for i in tick_vals],
         showgrid=True, gridcolor="rgba(255,255,255,0.06)", tickfont=dict(color="#94a3b8", size=11),
-        showspikes=True, spikemode="across", spikesnap="cursor", spikecolor="rgba(255,255,255,0.28)", spikethickness=1, fixedrange=False,
+        showspikes=True, spikemode="across", spikesnap="cursor",
+        spikecolor="rgba(255,255,255,0.28)", spikethickness=1, fixedrange=False,
     )
     fig.update_yaxes(**y_axis_cfg)
-    plotly_chart_compat(fig, config={"displayModeBar": True, "scrollZoom": True, "modeBarButtonsToRemove": ["lasso2d", "select2d"]})
+    plotly_chart_compat(
+        fig,
+        config={"displayModeBar": True, "scrollZoom": True, "modeBarButtonsToRemove": ["lasso2d", "select2d"]},
+    )
 
 
 def render_signal_banner(signal: TradeSignal, last_close: float, was_adjusted: bool):
@@ -716,4 +746,215 @@ def render_signal_banner(signal: TradeSignal, last_close: float, was_adjusted: b
         s1, s2, s3, s4 = st.columns(4)
         s1.info(f"**Structure:** {signal.market_structure}")
         s2.info(f"**Liquidity:** {signal.liquidity_zone}")
-        s3.info(f"**FVG:** {signal.fvg_
+        s3.info(f"**FVG:** {signal.fvg_zone}")
+        s4.info(f"**Order Block:** {signal.order_block}")
+        st.write(f"**وجہ:** {signal.reason}")
+
+
+@st.cache_data(ttl=45)
+def cached_ai_analysis(cache_key: str, api_key: str, prompt_text: str) -> dict:
+    client = genai.Client(api_key=api_key)
+    config = types.GenerateContentConfig(response_mime_type="application/json", response_schema=TradeSignal)
+    response = generate_with_fallback(client, contents=[prompt_text], config=config)
+    signal = response.parsed
+    if signal is None and response.text:
+        signal = TradeSignal.model_validate_json(response.text)
+    if signal is None:
+        raise ValueError("سگنل پارس نہیں ہو سکا۔")
+    return signal.model_dump()
+
+
+def analyze_image_signal(client, contents):
+    config = types.GenerateContentConfig(response_mime_type="application/json", response_schema=TradeSignal)
+    try:
+        response = generate_with_fallback(client, contents=contents, config=config)
+    except Exception as e:
+        st.error(f"AI تجزیہ ناکام رہا: {e}")
+        return None
+    signal = response.parsed
+    if signal is None and response.text:
+        signal = TradeSignal.model_validate_json(response.text)
+    return signal
+
+
+api_key = st.secrets.get("GEMINI_API_KEY")
+client = genai.Client(api_key=api_key) if api_key else None
+if not api_key:
+    st.warning("Streamlit Secrets میں GEMINI_API_KEY نہیں ملی؛ چارٹ اور SMC زونز پھر بھی چل رہے ہیں۔")
+
+st.session_state.setdefault("custom_lines", [])
+st.session_state.setdefault("focus_candles", 28)
+st.session_state.setdefault("zoom_factor", 0.75)
+st.session_state.setdefault("lock_zoom_range", True)
+
+tab_live, tab_chart = st.tabs(["📡 MT5 زوم SMC چارٹ (3-TP)", "🖼️ چارٹ امیج اینالائزر"])
+
+with tab_live:
+    col_coin, col_tf, col_custom = st.columns([2, 1, 2])
+    with col_coin:
+        selected_label = st.selectbox("سمبل منتخب کریں", list(MARKET_ASSETS.keys()), index=0)
+    with col_tf:
+        timeframe = st.selectbox("ٹائم فریم", TIMEFRAMES, index=2)
+    with col_custom:
+        custom_symbol = st.text_input("یا کوئی اور سمبل لکھیں (اختیاری)", placeholder="مثال: XAUUSD+, XAUUSDT, BTCUSDT")
+
+    if custom_symbol.strip():
+        sym = custom_symbol.strip().upper()
+        kind, code = (
+            ("mt5_gold", "XAU/USD")
+            if sym.startswith("XAUUSD")
+            else (("futures", sym) if sym.startswith("XAU") and sym.endswith("USDT") else ("crypto", sym))
+        )
+        display_name = sym
+    else:
+        kind, code = MARKET_ASSETS[selected_label]
+        display_name = selected_label
+
+    c_auto, c_refresh, c_reai = st.columns([2, 1, 1])
+    auto_refresh = c_auto.toggle("آٹو اپ ڈیٹ (15s)", value=False)
+    manual_refresh = c_refresh.button("ریفریش")
+    force_ai = c_reai.button("دوبارہ AI", type="primary")
+
+    l1, l2, l3, l4, l5, l6 = st.columns(6)
+    layers = {
+        "fvg": l1.checkbox("FVG", value=True),
+        "ob": l2.checkbox("Order Block", value=True),
+        "liq": l3.checkbox("EQH/EQL", value=True),
+        "sweep": l4.checkbox("Sweeps", value=True),
+        "bos": l5.checkbox("BOS/CHoCH", value=True),
+        "levels": l6.checkbox("TP1-3/SL", value=True),
+    }
+
+    try:
+        df, source_name, is_fallback = fetch_market_data(kind, code, timeframe)
+    except Exception as e:
+        st.error(f"ڈیٹا لوڈ نہیں ہو سکا: {e}")
+        st.stop()
+
+    last_row = df.iloc[-1]
+    last_close_val = float(last_row["close"])
+    last_time_str = str(last_row["time"])
+    dec = price_decimals(last_close_val)
+
+    if is_fallback:
+        st.warning(
+            f"⚠️ **{source_name}** چل رہا ہے (آخری کینڈل: `{last_time_str}` | قیمت: `{last_close_val:.{dec}f}`)۔ "
+            "MT5 کے برابر فیڈ کے لیے Secrets میں `TWELVEDATA_API_KEY` شامل کریں۔"
+        )
+    else:
+        st.caption(f"🟢 **لائیو فیڈ:** {source_name} | آخری کینڈل: `{last_time_str}` | قیمت: `{last_close_val:.{dec}f}`")
+
+    b1, b2, b3, b4, b5 = st.columns(5)
+    if b1.button("↕ پھیلائیں"):
+        st.session_state["zoom_factor"] = max(0.2, round(st.session_state["zoom_factor"] - 0.15, 2))
+        st.session_state["lock_zoom_range"] = True
+        st.rerun()
+    if b2.button("↕ سکیڑیں"):
+        st.session_state["zoom_factor"] = min(2.5, round(st.session_state["zoom_factor"] + 0.15, 2))
+        st.session_state["lock_zoom_range"] = True
+        st.rerun()
+    if b3.button("↔ کینڈل بڑی"):
+        st.session_state["focus_candles"] = max(10, st.session_state["focus_candles"] - 6)
+        st.rerun()
+    if b4.button("↔ کینڈل چھوٹی"):
+        st.session_state["focus_candles"] = min(100, st.session_state["focus_candles"] + 6)
+        st.rerun()
+    if b5.button("↺ فری زوم"):
+        st.session_state["lock_zoom_range"] = not st.session_state["lock_zoom_range"]
+        st.rerun()
+
+    z1, z2 = st.columns([2, 2])
+    focus_candles = z1.slider("کینڈل فوکس (تعداد)", 10, 100, st.session_state["focus_candles"], 1)
+    zoom_factor = z2.slider("سائیڈ اسکیل زوم (اپ/ڈاؤن)", 0.2, 2.5, st.session_state["zoom_factor"], 0.05)
+    st.session_state["focus_candles"] = focus_candles
+    st.session_state["zoom_factor"] = zoom_factor
+
+    p1, p2, p3, p4 = st.columns([2, 2, 1, 1])
+    line_price_input = p1.number_input(
+        "ٹک / پرائس لائن قیمت",
+        value=float(f"{last_close_val:.{dec}f}"),
+        step=0.1 if dec >= 2 else 0.01,
+        format=f"%.{dec}f",
+    )
+    line_label_input = p2.text_input("لیبل (اختیاری)", placeholder="مثال: Mark / Key")
+    if p3.button("لائن لگائیں"):
+        st.session_state["custom_lines"].append(
+            {"price": float(line_price_input), "label": line_label_input.strip() or f"Mark {line_price_input:.{dec}f}", "color": "#f59e0b"}
+        )
+        st.rerun()
+    if p4.button("لائن ہٹائیں") and st.session_state["custom_lines"]:
+        st.session_state["custom_lines"].pop()
+        st.rerun()
+
+    smc = detect_smc_engine(df)
+    signal_obj = None
+    was_adjusted = False
+    if api_key:
+        price_bucket = round(last_close_val, 1 if last_close_val >= 100 else 3)
+        analysis_key = f"{kind}:{code}:{source_name}:{timeframe}:{last_time_str}:{price_bucket}"
+        if force_ai:
+            cached_ai_analysis.clear()
+            st.cache_data.clear()
+            analysis_key = f"{analysis_key}:{int(time.time())}"
+
+        recent_df = df.tail(25)
+        recent_rows = (
+            recent_df[["time", "open", "high", "low", "close", "volume", "ema_20", "ema_50", "rsi_14"]]
+            .assign(time=lambda x: x["time"].astype(str))
+            .to_dict(orient="records")
+        )
+        prompt_text = (
+            f"آپ ایک SMC ٹریڈنگ تجزیہ کار ہیں۔ {display_name} ({timeframe}, سورس: {source_name}) کا تجزیہ کریں۔\n"
+            f"سخت شرط: موجودہ لائیو قیمت {last_close_val:.{dec}f} ہے، حالیہ رینج {recent_df['low'].min():.{dec}f} سے {recent_df['high'].max():.{dec}f}۔ "
+            f"entry_price لازماً {last_close_val:.{dec}f} کے ±1.5% کے اندر ہونا چاہیے۔ پرانے ڈپ یا دور کے لیول ہرگز نہ دیں۔\n"
+            f"BUY، SELL یا WAIT، entry_price، stop_loss، tp1، tp2، tp3 (فائنل TP)، take_profit، risk_reward، "
+            f"market_structure، liquidity_zone، fvg_zone، order_block اور مختصر reason (اردو) دیں۔\nڈیٹا: {recent_rows}"
+        )
+        try:
+            signal_dict = cached_ai_analysis(analysis_key, api_key, prompt_text)
+            raw_signal = TradeSignal.model_validate(signal_dict)
+            signal_obj, was_adjusted = align_signal_to_live_price(raw_signal, last_close_val)
+            if was_adjusted:
+                cached_ai_analysis.clear()
+                retry_key = f"{analysis_key}:live_lock:{int(time.time() // 10)}"
+                retry_prompt = prompt_text + f"\nتنبیہ: پچھلا Entry مارکیٹ سے باہر تھا، اب صرف {last_close_val:.{dec}f} کے قریب لیول دیں۔"
+                retry_dict = cached_ai_analysis(retry_key, api_key, retry_prompt)
+                signal_obj, was_adjusted = align_signal_to_live_price(
+                    TradeSignal.model_validate(retry_dict), last_close_val
+                )
+        except Exception as e:
+            st.warning(f"AI سگنل فی الحال نہیں آیا ({e})؛ چارٹ نیچے موجود ہے۔")
+
+    if signal_obj is not None:
+        render_signal_banner(signal_obj, last_close_val, was_adjusted)
+
+    render_risk_manager(signal_obj, last_close_val, kind, code)
+
+    chart_key = f"{kind}:{code}:{timeframe}:{focus_candles}:{zoom_factor if st.session_state['lock_zoom_range'] else 'free'}"
+    render_mt5_touch_chart(
+        df, smc, signal_obj, display_name, timeframe, layers,
+        focus_candles, st.session_state["custom_lines"],
+        zoom_factor if st.session_state["lock_zoom_range"] else None,
+        chart_key, kind, code,
+    )
+
+    if manual_refresh:
+        st.cache_data.clear()
+        st.rerun()
+    if auto_refresh:
+        time.sleep(15)
+        st.rerun()
+
+with tab_chart:
+    uploaded_file = st.file_uploader("چارٹ کی تصویر اپلوڈ کریں", type=["png", "jpg", "jpeg", "webp"])
+    if uploaded_file is not None:
+        image_compat(uploaded_file, caption="اپلوڈ شدہ چارٹ")
+        if st.button("تصویر کا تجزیہ کریں") and client:
+            contents = [
+                types.Part.from_bytes(data=uploaded_file.getvalue(), mime_type=uploaded_file.type or "image/png"),
+                "اس ٹریڈنگ چارٹ کا SMC تجزیہ کریں اور BUY، SELL یا WAIT، entry_price، stop_loss، tp1، tp2، tp3، take_profit، risk_reward، market_structure، liquidity_zone، fvg_zone، order_block اور مختصر reason (اردو) دیں۔",
+            ]
+            signal = analyze_image_signal(client, contents)
+            if signal:
+                render_signal_banner(signal, 0.0, False)
+                render_risk_manager(signal, 0.0, "mt5_gold", "XAU/USD")
