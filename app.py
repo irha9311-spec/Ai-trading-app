@@ -10,7 +10,7 @@ from google import genai
 from google.genai import errors, types
 from pydantic import BaseModel
 
-st.set_page_config(page_title="XAUUSD SMC Analyzer", layout="wide")
+st.set_page_config(page_title="XAUUSD Strict SMC Gate", layout="wide")
 
 st.markdown(
     """
@@ -112,34 +112,56 @@ def compute_three_tps(signal_obj: TradeSignal, live_price: float):
     return entry + move / 3.0, entry + (2.0 * move) / 3.0, tp3
 
 
-def sync_signal_to_live_price(signal: TradeSignal, live_price: float, max_drift_pct: float = 0.5):
-    if live_price <= 0:
-        return signal, False
+def apply_strict_wait_gate(signal: TradeSignal, live_price: float, max_drift_pct: float = 0.35):
+    if live_price <= 0 or signal.decision == "WAIT":
+        return signal, False, ""
+
     entry_v = parse_price(signal.entry_price)
-    if entry_v is None or abs(entry_v - live_price) / live_price * 100.0 <= max_drift_pct:
-        return signal, False
-    delta = live_price - entry_v
-    sl_v = parse_price(signal.stop_loss)
     tp3_v = parse_price(signal.tp3) or parse_price(signal.take_profit)
-    new_entry = live_price
-    new_sl = (sl_v + delta) if sl_v is not None else live_price * (0.996 if signal.decision == "BUY" else 1.004)
-    new_tp3 = (tp3_v + delta) if tp3_v is not None else live_price * (1.012 if signal.decision == "BUY" else 0.988)
-    new_tp1 = new_entry + (new_tp3 - new_entry) / 3.0
-    new_tp2 = new_entry + (2.0 * (new_tp3 - new_entry)) / 3.0
-    return (
-        signal.model_copy(
-            update={
-                "entry_price": fmt_gold(new_entry),
-                "stop_loss": fmt_gold(new_sl),
-                "tp1": fmt_gold(new_tp1),
-                "tp2": fmt_gold(new_tp2),
-                "tp3": fmt_gold(new_tp3),
-                "take_profit": fmt_gold(new_tp3),
-                "reason": f"{signal.reason} (ریٹ {fmt_gold(live_price)} کے مطابق Sync)",
-            }
-        ),
-        True,
-    )
+
+    if entry_v is None:
+        return signal.model_copy(update={"decision": "WAIT", "reason": "Entry واضح نہیں، اس لیے WAIT۔"}), True, "Entry missing"
+
+    drift_pct = abs(entry_v - live_price) / live_price * 100.0
+    if drift_pct > max_drift_pct:
+        return (
+            signal.model_copy(
+                update={
+                    "decision": "WAIT",
+                    "reason": f"لائیو ریٹ ({live_price:.2f}) اور Entry ({entry_v:.2f}) میں {drift_pct:.2f}% فرق ہے؛ پیچھے رہ جانے والی ٹریڈ منسوخ (WAIT)۔",
+                }
+            ),
+            True,
+            f"Drift {drift_pct:.2f}%",
+        )
+
+    if signal.decision == "SELL" and live_price < entry_v - 1.5:
+        if tp3_v is not None and live_price <= tp3_v:
+            return (
+                signal.model_copy(
+                    update={
+                        "decision": "WAIT",
+                        "reason": f"SELL ہدف ({tp3_v:.2f}) کے قریب/نیچے مارکیٹ نکل چکی ہے؛ اب WAIT کریں۔",
+                    }
+                ),
+                True,
+                "SELL past target",
+            )
+
+    if signal.decision == "BUY" and live_price > entry_v + 1.5:
+        if tp3_v is not None and live_price >= tp3_v:
+            return (
+                signal.model_copy(
+                    update={
+                        "decision": "WAIT",
+                        "reason": f"BUY ہدف ({tp3_v:.2f}) کے قریب/اوپر مارکیٹ نکل چکی ہے؛ اب WAIT کریں۔",
+                    }
+                ),
+                True,
+                "BUY past target",
+            )
+
+    return signal, False, ""
 
 
 def generate_with_fallback(client, contents, config=None):
@@ -174,12 +196,7 @@ def enrich_df(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def detect_full_smc(df: pd.DataFrame) -> dict:
-    out = {
-        "structure": "Range / Sideways",
-        "fvgs": [],
-        "order_blocks": [],
-        "candle_reading": "Neutral",
-    }
+    out = {"structure": "Range / Sideways", "fvgs": [], "order_blocks": [], "candle_reading": "Neutral"}
     if len(df) < 10:
         return out
     recent = df.tail(80).reset_index(drop=True)
@@ -192,35 +209,14 @@ def detect_full_smc(df: pd.DataFrame) -> dict:
         elif ch < p2l:
             out["fvgs"].append({"type": "Bearish FVG", "x0": i - 1, "x1": n - 1, "bottom": ch, "top": p2l})
 
-    bodies = (recent["close"] - recent["open"]).abs()
-    avg_body = float(bodies.tail(20).mean()) or 1e-9
-    for i in range(1, n - 1):
-        po, pc = float(recent.loc[i, "open"]), float(recent.loc[i, "close"])
-        no, nc = float(recent.loc[i + 1, "open"]), float(recent.loc[i + 1, "close"])
-        imp = abs(nc - no)
-        if nc > no and imp > avg_body * 1.5 and pc < po:
-            out["order_blocks"].append({"type": "Bullish OB", "x0": i, "x1": n - 1, "bottom": float(recent.loc[i, "low"]), "top": float(recent.loc[i, "high"])})
-        elif nc < no and imp > avg_body * 1.5 and pc > po:
-            out["order_blocks"].append({"type": "Bearish OB", "x0": i, "x1": n - 1, "bottom": float(recent.loc[i, "low"]), "top": float(recent.loc[i, "high"])})
-
     last_c = recent.iloc[-1]
     if float(last_c["close"]) > float(recent.iloc[-12]["high"]):
         out["structure"] = "Bullish BOS"
     elif float(last_c["close"]) < float(recent.iloc[-12]["low"]):
         out["structure"] = "Bearish BOS"
 
-    body_last = abs(float(last_c["close"]) - float(last_c["open"]))
-    upper_wick = float(last_c["high"]) - max(float(last_c["open"]), float(last_c["close"]))
-    lower_wick = min(float(last_c["open"]), float(last_c["close"])) - float(last_c["low"])
-    if lower_wick > body_last * 1.8:
-        out["candle_reading"] = "Bullish Rejection Wick"
-    elif upper_wick > body_last * 1.8:
-        out["candle_reading"] = "Bearish Rejection Wick"
-    else:
-        out["candle_reading"] = "Bullish Candle" if float(last_c["close"]) >= float(last_c["open"]) else "Bearish Candle"
-
+    out["candle_reading"] = "Bearish Drop" if float(last_c["close"]) < float(last_c["open"]) else "Bullish Push"
     out["fvgs"] = out["fvgs"][-3:]
-    out["order_blocks"] = out["order_blocks"][-3:]
     return out
 
 
@@ -253,20 +249,18 @@ def build_synthetic_gold_df(anchor_price: float, tf: str) -> pd.DataFrame:
     mins = step_map.get(tf, 15)
     now = pd.Timestamp.utcnow().tz_localize(None)
     rows = []
-    p = anchor_price - 8.0
+    p = anchor_price + 10.0
     for i in range(45):
         t = now - pd.Timedelta(minutes=(44 - i) * mins)
-        delta = ((i % 5) - 2) * 0.9 if i < 44 else (anchor_price - p)
+        delta = ((i % 4) - 2.3) * 0.8 if i < 44 else (anchor_price - p)
         o = p
         c = anchor_price if i == 44 else max(100.0, p + delta)
-        h = max(o, c) + 1.4
-        l = min(o, c) - 1.4
-        rows.append({"time": t, "open": o, "high": h, "low": l, "close": c, "volume": 0.0})
+        rows.append({"time": t, "open": o, "high": max(o, c) + 1.2, "low": min(o, c) - 1.2, "close": c, "volume": 0.0})
         p = c
     return enrich_df(pd.DataFrame(rows))
 
 
-def render_signal_panel(signal_obj: TradeSignal, live_price: float, balance: float, risk_pct: float, lot_size: float, synced: bool, smc: dict):
+def render_signal_panel(signal_obj: TradeSignal, live_price: float, balance: float, risk_pct: float, lot_size: float, gated: bool, gate_reason: str, smc: dict):
     entry_v = parse_price(signal_obj.entry_price) or live_price
     sl_v = parse_price(signal_obj.stop_loss)
     tp1_v, tp2_v, tp3_v = compute_three_tps(signal_obj, live_price)
@@ -280,20 +274,18 @@ def render_signal_panel(signal_obj: TradeSignal, live_price: float, balance: flo
     risk_usd = balance * (risk_pct / 100.0)
     est_loss = sl_dist * (100.0 * lot_size) if sl_dist > 0 else risk_usd
 
-    tp_profits = []
-    for tp_v in [tp1_v, tp2_v, tp3_v]:
-        if tp_v is not None and sl_dist > 0:
-            tp_profits.append(risk_usd * (1.0 / 3.0) * (abs(tp_v - entry_v) / sl_dist))
-        else:
-            tp_profits.append(0.0)
-
+    tp_profits = [
+        (risk_usd * (1.0 / 3.0) * (abs(tp_v - entry_v) / sl_dist)) if (tp_v is not None and sl_dist > 0) else 0.0
+        for tp_v in [tp1_v, tp2_v, tp3_v]
+    ]
     total_profit = sum(tp_profits)
     reward_pct = (total_profit / balance * 100.0) if balance > 0 else 0.0
     sig_cls = "sig-buy" if signal_obj.decision == "BUY" else ("sig-sell" if signal_obj.decision == "SELL" else "sig-wait")
+    label_txt = "NO / WAIT" if signal_obj.decision == "WAIT" else signal_obj.decision
 
     st.markdown(
         f"<div class='card'><div class='flex-row'>"
-        f"<div><div class='muted'>Signal</div><div class='{sig_cls}'>{signal_obj.decision}</div></div>"
+        f"<div><div class='muted'>Signal</div><div class='{sig_cls}'>{label_txt}</div></div>"
         f"<div style='text-align:right;'><div class='muted'>Entry</div>"
         f"<div class='mono-cyan'>{fmt_gold(entry_v)}</div>"
         f"<div class='muted'>Conf {max(1, min(99, int(signal_obj.confidence_pct)))}% · R:R {signal_obj.risk_reward}</div></div>"
@@ -316,8 +308,8 @@ def render_signal_panel(signal_obj: TradeSignal, live_price: float, balance: flo
         f"<div class='muted'><b>Liq:</b> {signal_obj.liquidity_zone} | <b>Candles:</b> {signal_obj.candle_reading}</div></div>",
         unsafe_allow_html=True,
     )
-    if synced:
-        st.caption("🔄 سگنل موجودہ MT5 ریٹ کے مطابق Sync کر دیا گیا ہے۔")
+    if gated:
+        st.warning(f"⛔ Strict Gate: {gate_reason} — اس لیے سگنل WAIT کر دیا گیا ہے۔")
     st.caption(signal_obj.reason)
 
 
@@ -328,9 +320,8 @@ client = genai.Client(api_key=api_key) if api_key else None
 st.session_state.setdefault("tf_value", "15m")
 tf = st.session_state["tf_value"]
 
-# سب سے اوپر MT5 قیمت ان پٹ (تاکہ آپ کے بروکر کا ریٹ عین میچ کرے)
 top1, top2, top3, top4, top5 = st.columns([1.4, 1.1, 1.1, 1.1, 1.1])
-mt5_price = top1.number_input("MT5 GOLD Rate", min_value=100.0, value=3656.40, step=0.10, format="%.2f")
+mt5_price = top1.number_input("MT5 GOLD Rate", min_value=100.0, value=3634.75, step=0.10, format="%.2f")
 balance = top2.number_input("Balance ($)", min_value=50.0, value=1000.0, step=50.0)
 risk_pct = top3.number_input("Risk %", min_value=0.1, max_value=10.0, value=1.0, step=0.25)
 lot_size = top4.number_input("Lot Size", min_value=0.01, max_value=10.0, value=0.01, step=0.01)
@@ -354,79 +345,9 @@ st.markdown(
     "</div></div>",
     unsafe_allow_html=True,
 )
-
 smc = detect_full_smc(df)
 
-tab_live, tab_photo = st.tabs(["📡 Live SMC Analysis", "📷 Upload Photo SMC"])
-
-with tab_live:
-    signal_obj = None
-    synced = False
-    if api_key and st.button("Analyze Live XAUUSD", type="primary"):
-        rows = df.tail(15)[["time", "open", "high", "low", "close", "ema_20", "ema_50", "rsi_14"]].assign(time=lambda x: x["time"].astype(str)).to_dict(orient="records")
-        prompt = (
-            f"Analyze XAUUSD ({tf}, {src}). LIVE PRICE: {live_price:.2f}. SMC: {smc}. "
-            f"Return BUY/SELL/WAIT, confidence_pct, entry_price, stop_loss, tp1, tp2, tp3, take_profit, "
-            f"risk_reward, risk_pct_recommended, market_structure, fvg_zone, order_block, liquidity_zone, "
-            f"candle_reading, and short Urdu reason. Data: {rows}"
-        )
-        try:
-            cfg = types.GenerateContentConfig(response_mime_type="application/json", response_schema=TradeSignal)
-            resp = generate_with_fallback(client, contents=[prompt], config=cfg)
-            sig = resp.parsed or (TradeSignal.model_validate_json(resp.text) if resp.text else None)
-            if sig:
-                signal_obj, synced = sync_signal_to_live_price(sig, live_price, max_drift_pct=0.5)
-                st.session_state["last_live_signal"] = (signal_obj.model_dump(), synced)
-        except Exception as e:
-            st.warning(f"AI سگنل نہیں آیا: {e}")
-
-    if signal_obj is None and "last_live_signal" in st.session_state:
-        d_raw, s_raw = st.session_state["last_live_signal"]
-        signal_obj, synced = TradeSignal.model_validate(d_raw), bool(s_raw)
-
-    col_chart, col_panel = st.columns([1.3, 1])
-    with col_chart:
-        view_df = df.tail(45).reset_index(drop=True)
-        n = len(view_df)
-        x_idx = list(range(n))
-        x_labels = view_df["time"].dt.strftime("%H:%M").tolist()
-        fig = go.Figure(
-            data=[
-                go.Candlestick(
-                    x=x_idx, open=view_df["open"], high=view_df["high"], low=view_df["low"], close=view_df["close"],
-                    increasing_line_color="#22c55e", decreasing_line_color="#ef4444",
-                    increasing_fillcolor="#22c55e", decreasing_fillcolor="#ef4444", whiskerwidth=0.25, showlegend=False,
-                )
-            ]
-        )
-        if signal_obj is not None:
-            entry_v = parse_price(signal_obj.entry_price)
-            sl_v = parse_price(signal_obj.stop_loss)
-            tp1_v, tp2_v, tp3_v = compute_three_tps(signal_obj, live_price)
-            for lbl, val, col in [
-                ("ENTRY", entry_v, "#2dd4bf"),
-                (f"SL ({price_to_pips(entry_v, sl_v):.1f}p)", sl_v, "#ef4444"),
-                (f"TP1 ({price_to_pips(entry_v, tp1_v):.1f}p)", tp1_v, "#86efac"),
-                (f"TP2 ({price_to_pips(entry_v, tp2_v):.1f}p)", tp2_v, "#4ade80"),
-                (f"TP3 ({price_to_pips(entry_v, tp3_v):.1f}p)", tp3_v, "#16a34a"),
-            ]:
-                if val is not None:
-                    fig.add_hline(y=val, line_dash="dash", line_width=1.2, line_color=col, annotation_text=f"{lbl} {val:.2f}", annotation_position="top left")
-        fig.add_hline(y=live_price, line_dash="dot", line_width=1.2, line_color="#2dd4bf")
-        tick_step = max(1, n // 4)
-        fig.update_layout(
-            uirevision=f"xauusd:{tf}", xaxis_rangeslider_visible=False, height=410,
-            paper_bgcolor="#071212", plot_bgcolor="#071212", margin=dict(l=4, r=80, t=10, b=28), showlegend=False,
-        )
-        fig.update_xaxes(tickmode="array", tickvals=x_idx[::tick_step], ticktext=[x_labels[i] for i in x_idx[::tick_step]], gridcolor="rgba(45,212,191,0.08)")
-        fig.update_yaxes(side="right", tickformat=".2f", gridcolor="rgba(45,212,191,0.08)")
-        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False, "scrollZoom": True})
-
-    with col_panel:
-        if signal_obj is not None:
-            render_signal_panel(signal_obj, live_price, balance, risk_pct, lot_size, synced, smc)
-        else:
-            st.info(f"SMC: {smc['structure']} | Candles: {smc['candle_reading']} — اوپر Analyze Live XAUUSD دبائیں۔")
+tab_photo, tab_live = st.tabs(["📷 Upload Photo SMC", "📡 Live SMC Analysis"])
 
 with tab_photo:
     uploaded = st.file_uploader("MT5 چارٹ کی تصویر اپلوڈ کریں", type=["png", "jpg", "jpeg", "webp"])
@@ -438,7 +359,8 @@ with tab_photo:
                 client,
                 contents=[
                     types.Part.from_bytes(data=uploaded.getvalue(), mime_type=uploaded.type or "image/png"),
-                    f"Analyze this XAUUSD chart using SMC, FVG, OB, liquidity, and candles. Reference rate: {live_price:.2f}. "
+                    f"Analyze this XAUUSD chart using SMC, FVG, OB, liquidity, and candles. CURRENT LIVE RATE IS {live_price:.2f}. "
+                    f"If price has already moved past a SELL/BUY setup or is outside ±0.35% of {live_price:.2f}, return WAIT. "
                     "Return BUY/SELL/WAIT, confidence_pct, entry_price, stop_loss, tp1, tp2, tp3, take_profit, "
                     "risk_reward, risk_pct_recommended, market_structure, fvg_zone, order_block, liquidity_zone, "
                     "candle_reading, and short Urdu reason.",
@@ -447,8 +369,56 @@ with tab_photo:
             )
             raw_sig = resp.parsed or (TradeSignal.model_validate_json(resp.text) if resp.text else None)
             if raw_sig:
-                synced_sig, was_sync = sync_signal_to_live_price(raw_sig, live_price, max_drift_pct=0.5)
-                render_signal_panel(synced_sig, live_price, balance, risk_pct, lot_size, was_sync, smc)
+                gated_sig, was_gated, gate_reason = apply_strict_wait_gate(raw_sig, live_price, max_drift_pct=0.35)
+                render_signal_panel(gated_sig, live_price, balance, risk_pct, lot_size, was_gated, gate_reason, smc)
+
+with tab_live:
+    signal_obj = None
+    gated = False
+    gate_reason = ""
+    if api_key and st.button("Analyze Live XAUUSD", type="primary"):
+        rows = df.tail(15)[["time", "open", "high", "low", "close", "ema_20", "ema_50", "rsi_14"]].assign(time=lambda x: x["time"].astype(str)).to_dict(orient="records")
+        prompt = (
+            f"Analyze XAUUSD ({tf}, {src}). LIVE RATE: {live_price:.2f}. SMC: {smc}. "
+            f"If no valid fresh setup exists near {live_price:.2f}, return WAIT. "
+            f"Return BUY/SELL/WAIT, confidence_pct, entry_price, stop_loss, tp1, tp2, tp3, take_profit, "
+            f"risk_reward, risk_pct_recommended, market_structure, fvg_zone, order_block, liquidity_zone, "
+            f"candle_reading, and short Urdu reason. Data: {rows}"
+        )
+        try:
+            cfg = types.GenerateContentConfig(response_mime_type="application/json", response_schema=TradeSignal)
+            resp = generate_with_fallback(client, contents=[prompt], config=cfg)
+            raw_sig = resp.parsed or (TradeSignal.model_validate_json(resp.text) if resp.text else None)
+            if raw_sig:
+                signal_obj, gated, gate_reason = apply_strict_wait_gate(raw_sig, live_price, max_drift_pct=0.35)
+        except Exception as e:
+            st.warning(f"AI سگنل نہیں آیا: {e}")
+
+    view_df = df.tail(45).reset_index(drop=True)
+    n = len(view_df)
+    x_idx = list(range(n))
+    x_labels = view_df["time"].dt.strftime("%H:%M").tolist()
+    fig = go.Figure(
+        data=[
+            go.Candlestick(
+                x=x_idx, open=view_df["open"], high=view_df["high"], low=view_df["low"], close=view_df["close"],
+                increasing_line_color="#22c55e", decreasing_line_color="#ef4444",
+                increasing_fillcolor="#22c55e", decreasing_fillcolor="#ef4444", whiskerwidth=0.25, showlegend=False,
+            )
+        ]
+    )
+    fig.add_hline(y=live_price, line_dash="dot", line_width=1.2, line_color="#2dd4bf")
+    tick_step = max(1, n // 4)
+    fig.update_layout(
+        uirevision=f"xauusd:{tf}", xaxis_rangeslider_visible=False, height=400,
+        paper_bgcolor="#071212", plot_bgcolor="#071212", margin=dict(l=4, r=80, t=10, b=28), showlegend=False,
+    )
+    fig.update_xaxes(tickmode="array", tickvals=x_idx[::tick_step], ticktext=[x_labels[i] for i in x_idx[::tick_step]], gridcolor="rgba(45,212,191,0.08)")
+    fig.update_yaxes(side="right", tickformat=".2f", gridcolor="rgba(45,212,191,0.08)")
+    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False, "scrollZoom": True})
+
+    if signal_obj is not None:
+        render_signal_panel(signal_obj, live_price, balance, risk_pct, lot_size, gated, gate_reason, smc)
 
 st.markdown("#### Timeframe")
 tf_cols = st.columns(len(TIMEFRAMES))
