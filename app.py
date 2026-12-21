@@ -14,7 +14,7 @@ from pydantic import BaseModel
 st.set_page_config(page_title="AI Trading Signal Analyzer", layout="wide")
 st.title("AI Trading Signal Analyzer")
 st.caption(
-    "تیز لائیو فیڈ + 1 SL / 3 برابر TPs و Pips + MT5 زوم چارٹ + آٹو SMC مارکنگ + AI سگنل"
+    "Live-Price Locked SMC Analyzer + 1 SL / 3 برابر TPs و Pips + MT5 زوم چارٹ"
 )
 
 st.markdown(
@@ -174,6 +174,46 @@ def compute_three_tps(
     tp1 = entry + total_move * (1.0 / 3.0)
     tp2 = entry + total_move * (2.0 / 3.0)
     return tp1, tp2, tp3
+
+
+def align_signal_to_live_price(signal: TradeSignal, last_close: float, max_drift_pct: float = 1.5) -> tuple[TradeSignal, bool]:
+    """اگر AI پرانے ڈیپ پر Entry دے دے تو اسے موجودہ لائیو قیمت کے مطابق شفٹ کرتا ہے"""
+    if last_close <= 0:
+        return signal, False
+    entry_v = parse_price(signal.entry_price)
+    if entry_v is None:
+        return signal, False
+
+    drift_pct = abs(entry_v - last_close) / last_close * 100.0
+    if drift_pct <= max_drift_pct:
+        return signal, False
+
+    delta = last_close - entry_v
+    sl_v = parse_price(signal.stop_loss)
+    tp3_v = parse_price(signal.tp3) or parse_price(signal.take_profit)
+
+    new_entry = last_close
+    new_sl = (sl_v + delta) if sl_v is not None else (
+        last_close * (0.995 if signal.decision == "BUY" else 1.005)
+    )
+    new_tp3 = (tp3_v + delta) if tp3_v is not None else (
+        last_close * (1.012 if signal.decision == "BUY" else 0.988)
+    )
+    new_tp1 = new_entry + (new_tp3 - new_entry) * (1.0 / 3.0)
+    new_tp2 = new_entry + (new_tp3 - new_entry) * (2.0 / 3.0)
+
+    adjusted = signal.model_copy(
+        update={
+            "entry_price": format_price(new_entry),
+            "stop_loss": format_price(new_sl),
+            "tp1": format_price(new_tp1),
+            "tp2": format_price(new_tp2),
+            "tp3": format_price(new_tp3),
+            "take_profit": format_price(new_tp3),
+            "reason": f"{signal.reason} (لائیو قیمت {format_price(last_close)} کے مطابق Auto-Aligned)",
+        }
+    )
+    return adjusted, True
 
 
 def generate_with_fallback(client, contents, config=None):
@@ -652,17 +692,22 @@ def render_mt5_touch_chart(
     plotly_chart_compat(fig, config={"displayModeBar": True, "scrollZoom": True, "modeBarButtonsToRemove": ["lasso2d", "select2d"]})
 
 
-def render_signal_banner(signal: TradeSignal, last_close: float):
+def render_signal_banner(signal: TradeSignal, last_close: float, was_adjusted: bool):
     entry_v = parse_price(signal.entry_price)
+    drift_txt = ""
     if entry_v is not None and last_close > 0:
-        drift_pct = abs(entry_v - last_close) / last_close * 100.0
-        if drift_pct > 1.5:
-            st.error(f"⚠️ تنبیہ: Entry ({format_price(entry_v)}) موجودہ قیمت ({format_price(last_close)}) سے {drift_pct:.2f}% دور ہے۔")
+        drift_pct = (entry_v - last_close) / last_close * 100.0
+        drift_txt = f" (Δ {drift_pct:+.2f}%)"
+
+    if was_adjusted:
+        st.info(
+            f"🔄 AI کا پرانا Entry مارکیٹ سے بہت دور تھا، اس لیے موجودہ قیمت **{format_price(last_close)}** کے مطابق Auto-Align کر دیا گیا ہے۔"
+        )
 
     tp1, tp2, tp3 = compute_three_tps(signal, last_close)
     st.markdown(f"### فیصلہ: **{signal.decision}**")
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Entry Price", signal.entry_price)
+    c1.metric("Entry Price", f"{signal.entry_price}{drift_txt}")
     c2.metric("Stop Loss (SL)", signal.stop_loss)
     c3.metric("TP1 / TP2", f"{format_price(tp1)} / {format_price(tp2)}")
     c4.metric("TP3 (Final) & R:R", f"{format_price(tp3)} ({signal.risk_reward})")
@@ -671,186 +716,4 @@ def render_signal_banner(signal: TradeSignal, last_close: float):
         s1, s2, s3, s4 = st.columns(4)
         s1.info(f"**Structure:** {signal.market_structure}")
         s2.info(f"**Liquidity:** {signal.liquidity_zone}")
-        s3.info(f"**FVG:** {signal.fvg_zone}")
-        s4.info(f"**Order Block:** {signal.order_block}")
-        st.write(f"**وجہ:** {signal.reason}")
-
-
-@st.cache_data(ttl=45)
-def cached_ai_analysis(cache_key: str, api_key: str, prompt_text: str) -> dict:
-    client = genai.Client(api_key=api_key)
-    config = types.GenerateContentConfig(response_mime_type="application/json", response_schema=TradeSignal)
-    response = generate_with_fallback(client, contents=[prompt_text], config=config)
-    signal = response.parsed
-    if signal is None and response.text:
-        signal = TradeSignal.model_validate_json(response.text)
-    if signal is None:
-        raise ValueError("سگنل پارس نہیں ہو سکا۔")
-    return signal.model_dump()
-
-
-def analyze_image_signal(client, contents):
-    config = types.GenerateContentConfig(response_mime_type="application/json", response_schema=TradeSignal)
-    try:
-        response = generate_with_fallback(client, contents=contents, config=config)
-    except Exception as e:
-        st.error(f"AI تجزیہ ناکام رہا: {e}")
-        return None
-    signal = response.parsed
-    if signal is None and response.text:
-        signal = TradeSignal.model_validate_json(response.text)
-    return signal
-
-
-api_key = st.secrets.get("GEMINI_API_KEY")
-client = genai.Client(api_key=api_key) if api_key else None
-if not api_key:
-    st.warning("Streamlit Secrets میں GEMINI_API_KEY نہیں ملی؛ چارٹ اور SMC زونز پھر بھی چل رہے ہیں۔")
-
-st.session_state.setdefault("custom_lines", [])
-st.session_state.setdefault("focus_candles", 28)
-st.session_state.setdefault("zoom_factor", 0.75)
-st.session_state.setdefault("lock_zoom_range", True)
-
-tab_live, tab_chart = st.tabs(["📡 MT5 زوم SMC چارٹ (3-TP)", "🖼️ چارٹ امیج اینالائزر"])
-
-with tab_live:
-    col_coin, col_tf, col_custom = st.columns([2, 1, 2])
-    with col_coin:
-        selected_label = st.selectbox("سمبل منتخب کریں", list(MARKET_ASSETS.keys()), index=0)
-    with col_tf:
-        timeframe = st.selectbox("ٹائم فریم", TIMEFRAMES, index=1)
-    with col_custom:
-        custom_symbol = st.text_input("یا کوئی اور سمبل لکھیں (اختیاری)", placeholder="مثال: XAUUSD+, XAUUSDT, BTCUSDT")
-
-    if custom_symbol.strip():
-        sym = custom_symbol.strip().upper()
-        kind, code = ("mt5_gold", "XAU/USD") if sym.startswith("XAUUSD") else (("futures", sym) if sym.startswith("XAU") and sym.endswith("USDT") else ("crypto", sym))
-        display_name = sym
-    else:
-        kind, code = MARKET_ASSETS[selected_label]
-        display_name = selected_label
-
-    c_auto, c_refresh, c_reai = st.columns([2, 1, 1])
-    auto_refresh = c_auto.toggle("آٹو اپ ڈیٹ (15s)", value=False)
-    manual_refresh = c_refresh.button("ریفریش")
-    force_ai = c_reai.button("دوبارہ AI", type="primary")
-
-    l1, l2, l3, l4, l5, l6 = st.columns(6)
-    layers = {
-        "fvg": l1.checkbox("FVG", value=True),
-        "ob": l2.checkbox("Order Block", value=True),
-        "liq": l3.checkbox("EQH/EQL", value=True),
-        "sweep": l4.checkbox("Sweeps", value=True),
-        "bos": l5.checkbox("BOS/CHoCH", value=True),
-        "levels": l6.checkbox("TP1-3/SL", value=True),
-    }
-
-    try:
-        df, source_name, is_fallback = fetch_market_data(kind, code, timeframe)
-    except Exception as e:
-        st.error(f"ڈیٹا لوڈ نہیں ہو سکا: {e}")
-        st.stop()
-
-    last_row = df.iloc[-1]
-    last_close_val = float(last_row["close"])
-    last_time_str = str(last_row["time"])
-    dec = price_decimals(last_close_val)
-
-    if is_fallback:
-        st.warning(f"⚠️ **{source_name}** چل رہا ہے (آخری کینڈل: `{last_time_str}` | قیمت: `{last_close_val:.{dec}f}`)۔")
-    else:
-        st.caption(f"🟢 **لائیو فیڈ:** {source_name} | آخری کینڈل: `{last_time_str}` | قیمت: `{last_close_val:.{dec}f}`")
-
-    b1, b2, b3, b4, b5 = st.columns(5)
-    if b1.button("↕ پھیلائیں"):
-        st.session_state["zoom_factor"] = max(0.2, round(st.session_state["zoom_factor"] - 0.15, 2))
-        st.session_state["lock_zoom_range"] = True
-        st.rerun()
-    if b2.button("↕ سکیڑیں"):
-        st.session_state["zoom_factor"] = min(2.5, round(st.session_state["zoom_factor"] + 0.15, 2))
-        st.session_state["lock_zoom_range"] = True
-        st.rerun()
-    if b3.button("↔ کینڈل بڑی"):
-        st.session_state["focus_candles"] = max(10, st.session_state["focus_candles"] - 6)
-        st.rerun()
-    if b4.button("↔ کینڈل چھوٹی"):
-        st.session_state["focus_candles"] = min(100, st.session_state["focus_candles"] + 6)
-        st.rerun()
-    if b5.button("↺ فری زوم"):
-        st.session_state["lock_zoom_range"] = not st.session_state["lock_zoom_range"]
-        st.rerun()
-
-    z1, z2 = st.columns([2, 2])
-    focus_candles = z1.slider("کینڈل فوکس (تعداد)", 10, 100, st.session_state["focus_candles"], 1)
-    zoom_factor = z2.slider("سائیڈ اسکیل زوم (اپ/ڈاؤن)", 0.2, 2.5, st.session_state["zoom_factor"], 0.05)
-    st.session_state["focus_candles"] = focus_candles
-    st.session_state["zoom_factor"] = zoom_factor
-
-    p1, p2, p3, p4 = st.columns([2, 2, 1, 1])
-    line_price_input = p1.number_input("ٹک / پرائس لائن قیمت", value=float(f"{last_close_val:.{dec}f}"), step=0.1 if dec >= 2 else 0.01, format=f"%.{dec}f")
-    line_label_input = p2.text_input("لیبل (اختیاری)", placeholder="مثال: Mark / Key")
-    if p3.button("لائن لگائیں"):
-        st.session_state["custom_lines"].append({"price": float(line_price_input), "label": line_label_input.strip() or f"Mark {line_price_input:.{dec}f}", "color": "#f59e0b"})
-        st.rerun()
-    if p4.button("لائن ہٹائیں") and st.session_state["custom_lines"]:
-        st.session_state["custom_lines"].pop()
-        st.rerun()
-
-    smc = detect_smc_engine(df)
-    signal_obj = None
-    if api_key:
-        price_bucket = round(last_close_val, 1 if last_close_val >= 100 else 3)
-        analysis_key = f"{kind}:{code}:{timeframe}:{last_time_str}:{price_bucket}"
-        if force_ai:
-            cached_ai_analysis.clear()
-            st.cache_data.clear()
-            analysis_key = f"{analysis_key}:{int(time.time())}"
-
-        recent_df = df.tail(25)
-        recent_rows = recent_df[["time", "open", "high", "low", "close", "volume", "ema_20", "ema_50", "rsi_14"]].assign(time=lambda x: x["time"].astype(str)).to_dict(orient="records")
-        prompt_text = (
-            f"آپ ایک SMC ٹریڈنگ تجزیہ کار ہیں۔ {display_name} ({timeframe}, سورس: {source_name}) کا تجزیہ کریں۔\n"
-            f"موجودہ قیمت {last_close_val:.{dec}f} ہے، رینج {recent_df['low'].min():.{dec}f} سے {recent_df['high'].max():.{dec}f}۔ "
-            f"BUY، SELL یا WAIT، entry_price، stop_loss، tp1، tp2، tp3 (فائنل TP)، take_profit، risk_reward، "
-            f"market_structure، liquidity_zone، fvg_zone، order_block اور مختصر reason (اردو) دیں۔\nڈیٹا: {recent_rows}"
-        )
-        try:
-            signal_dict = cached_ai_analysis(analysis_key, api_key, prompt_text)
-            signal_obj = TradeSignal.model_validate(signal_dict)
-        except Exception as e:
-            st.warning(f"AI سگنل فی الحال نہیں آیا ({e})؛ چارٹ نیچے موجود ہے۔")
-
-    if signal_obj is not None:
-        render_signal_banner(signal_obj, last_close_val)
-
-    render_risk_manager(signal_obj, last_close_val, kind, code)
-
-    chart_key = f"{kind}:{code}:{timeframe}:{focus_candles}:{zoom_factor if st.session_state['lock_zoom_range'] else 'free'}"
-    render_mt5_touch_chart(
-        df, smc, signal_obj, display_name, timeframe, layers,
-        focus_candles, st.session_state["custom_lines"],
-        zoom_factor if st.session_state["lock_zoom_range"] else None,
-        chart_key, kind, code,
-    )
-
-    if manual_refresh:
-        st.cache_data.clear()
-        st.rerun()
-    if auto_refresh:
-        time.sleep(15)
-        st.rerun()
-
-with tab_chart:
-    uploaded_file = st.file_uploader("چارٹ کی تصویر اپلوڈ کریں", type=["png", "jpg", "jpeg", "webp"])
-    if uploaded_file is not None:
-        image_compat(uploaded_file, caption="اپلوڈ شدہ چارٹ")
-        if st.button("تصویر کا تجزیہ کریں") and client:
-            contents = [
-                types.Part.from_bytes(data=uploaded_file.getvalue(), mime_type=uploaded_file.type or "image/png"),
-                "اس ٹریڈنگ چارٹ کا SMC تجزیہ کریں اور BUY، SELL یا WAIT، entry_price، stop_loss، tp1، tp2، tp3، take_profit، risk_reward، market_structure، liquidity_zone، fvg_zone، order_block اور مختصر reason (اردو) دیں۔",
-            ]
-            signal = analyze_image_signal(client, contents)
-            if signal:
-                render_signal_banner(signal, 0.0)
-                render_risk_manager(signal, 0.0, "mt5_gold", "XAU/USD")
+        s3.info(f"**FVG:** {signal.fvg_
