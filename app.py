@@ -1,6 +1,5 @@
 import re
 import time
-from io import StringIO
 from typing import Literal
 
 import pandas as pd
@@ -78,11 +77,11 @@ MARKET_ASSETS = {
     "XAUUSD+ (MT5 Gold)": ("mt5_gold", "XAU/USD"),
     "XAUUSDT (Gold Futures)": ("futures", "XAUUSDT"),
     "PAXG/USDT (Gold Token)": ("crypto", "PAXGUSDT"),
-    "XAU/USD (Gold Spot)": ("metal_fx", "XAUUSD"),
     "BTC/USDT (Bitcoin)": ("crypto", "BTCUSDT"),
     "ETH/USDT (Ethereum)": ("crypto", "ETHUSDT"),
-    "EUR/USD (Euro / USD)": ("metal_fx", "EURUSD"),
-    "GBP/USD (British Pound / USD)": ("metal_fx", "GBPUSD"),
+    "SOL/USDT (Solana)": ("crypto", "SOLUSDT"),
+    "EUR/USD (Euro / USD)": ("fx", "EURUSD"),
+    "GBP/USD (British Pound / USD)": ("fx", "GBPUSD"),
 }
 
 TIMEFRAMES = ["1m", "5m", "15m", "1h", "4h", "1d"]
@@ -130,7 +129,7 @@ def get_pip_size(kind: str, code: str, price: float) -> float:
         return 0.1
     if "JPY" in up:
         return 0.01
-    if any(k in up for k in ("METAL_FX", "FX_RATE")):
+    if kind == "fx":
         return 0.0001
     return 1.0 if price >= 100 else (0.01 if price >= 1 else 0.0001)
 
@@ -146,7 +145,11 @@ def compute_three_tps(signal_obj: TradeSignal, last_close: float):
     sl = parse_price(signal_obj.stop_loss)
     tp3 = parse_price(signal_obj.tp3) or parse_price(signal_obj.take_profit)
     if tp3 is None and sl is not None and entry != sl:
-        direction = 1.0 if signal_obj.decision == "BUY" else (-1.0 if signal_obj.decision == "SELL" else (1.0 if entry > sl else -1.0))
+        direction = (
+            1.0
+            if signal_obj.decision == "BUY"
+            else (-1.0 if signal_obj.decision == "SELL" else (1.0 if entry > sl else -1.0))
+        )
         tp3 = entry + direction * abs(entry - sl) * 3.0
     if tp3 is None:
         return None, None, None
@@ -213,7 +216,7 @@ def enrich_df(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-@st.cache_data(ttl=4)
+@st.cache_data(ttl=5)
 def fetch_twelvedata(symbol: str, interval: str, api_key: str) -> pd.DataFrame:
     td_map = {"1m": "1min", "5m": "5min", "15m": "15min", "1h": "1h", "4h": "4h", "1d": "1day"}
     r = requests.get(
@@ -234,30 +237,75 @@ def fetch_twelvedata(symbol: str, interval: str, api_key: str) -> pd.DataFrame:
     return enrich_df(df)
 
 
-@st.cache_data(ttl=2)
+@st.cache_data(ttl=4)
 def fetch_binance(symbol: str, interval: str, futures: bool = False) -> pd.DataFrame:
-    url = "https://fapi.binance.com/fapi/v1/klines" if futures else "https://api.binance.com/api/v3/klines"
-    r = requests.get(url, params={"symbol": symbol.upper(), "interval": interval, "limit": 120}, timeout=6)
-    r.raise_for_status()
-    raw = r.json()
-    df = pd.DataFrame(
-        raw,
-        columns=["open_time", "open", "high", "low", "close", "volume", "close_time", "qv", "trades", "tbb", "tbq", "ignore"],
+    urls = (
+        ["https://fapi.binance.com/fapi/v1/klines"]
+        if futures
+        else ["https://data-api.binance.vision/api/v3/klines", "https://api.binance.com/api/v3/klines"]
     )
-    df["time"] = pd.to_datetime(df["open_time"], unit="ms")
-    return enrich_df(df)
+    last_err = None
+    for url in urls:
+        try:
+            r = requests.get(url, params={"symbol": symbol.upper(), "interval": interval, "limit": 120}, timeout=6)
+            r.raise_for_status()
+            raw = r.json()
+            df = pd.DataFrame(
+                raw,
+                columns=["open_time", "open", "high", "low", "close", "volume", "close_time", "qv", "trades", "tbb", "tbq", "ignore"],
+            )
+            df["time"] = pd.to_datetime(df["open_time"], unit="ms")
+            return enrich_df(df)
+        except Exception as e:
+            last_err = e
+    raise RuntimeError(f"Binance ناکام: {last_err}")
+
+
+@st.cache_data(ttl=30)
+def fetch_coingecko_paxg_series() -> pd.DataFrame:
+    r = requests.get(
+        "https://api.coingecko.com/api/v3/coins/pax-gold/market_chart",
+        params={"vs_currency": "usd", "days": "7"},
+        timeout=8,
+    )
+    r.raise_for_status()
+    prices = r.json().get("prices") or []
+    if not prices:
+        raise ValueError("CoinGecko PAXG خالی ہے۔")
+    rows = []
+    for i, (ts, p) in enumerate(prices[-90:]):
+        val = float(p)
+        prev = float(prices[-90:][i - 1][1]) if i > 0 else val
+        rows.append(
+            {
+                "time": pd.to_datetime(ts, unit="ms"),
+                "open": prev,
+                "high": max(prev, val) * 1.0008,
+                "low": min(prev, val) * 0.9992,
+                "close": val,
+                "volume": 0.0,
+            }
+        )
+    return enrich_df(pd.DataFrame(rows))
 
 
 @st.cache_data(ttl=60)
-def fetch_stooq(code: str) -> pd.DataFrame:
-    r = requests.get(f"https://stooq.com/q/d/l/?s={code.lower()}&i=d", timeout=8)
+def fetch_fx_spot(code: str) -> pd.DataFrame:
+    r = requests.get("https://open.er-api.com/v6/latest/USD", timeout=8)
     r.raise_for_status()
-    df = pd.read_csv(StringIO(r.text)).dropna(subset=["Close"]).tail(120).copy()
-    df["time"] = pd.to_datetime(df["Date"])
-    df = df.rename(columns={"Open": "open", "High": "high", "Low": "low", "Close": "close", "Volume": "volume"})
-    if "volume" not in df.columns:
-        df["volume"] = 0.0
-    return enrich_df(df)
+    rates = r.json().get("rates") or {}
+    if code == "EURUSD":
+        rate = 1.0 / float(rates["EUR"])
+    elif code == "GBPUSD":
+        rate = 1.0 / float(rates["GBP"])
+    else:
+        rate = float(rates[code])
+    now = pd.Timestamp.utcnow().tz_localize(None)
+    rows = []
+    for i in range(30):
+        t = now - pd.Timedelta(minutes=(29 - i) * 15)
+        rows.append({"time": t, "open": rate, "high": rate, "low": rate, "close": rate, "volume": 0.0})
+    return enrich_df(pd.DataFrame(rows))
 
 
 def fetch_market_data(kind: str, code: str, tf: str):
@@ -269,22 +317,27 @@ def fetch_market_data(kind: str, code: str, tf: str):
             except Exception:
                 pass
         try:
-            return fetch_binance("PAXGUSDT", tf, False), "Binance PAXG/USDT (Gold Proxy)", True
+            return fetch_binance("PAXGUSDT", tf, False), "Binance PAXG/USDT", True
         except Exception:
-            return fetch_stooq("XAUUSD"), "Stooq Daily (Delayed)", True
+            return fetch_coingecko_paxg_series(), "CoinGecko PAXG/USD", True
     if kind == "futures":
         try:
             return fetch_binance(code, tf, True), "Binance Futures", False
         except Exception:
-            return fetch_binance("PAXGUSDT", tf, False), "Binance PAXG/USDT", True
+            return fetch_coingecko_paxg_series(), "CoinGecko PAXG/USD", True
     if kind == "crypto":
-        return fetch_binance(code, tf, False), "Binance Spot", False
-    if td_key and code in ("XAUUSD", "EURUSD", "GBPUSD"):
+        try:
+            return fetch_binance(code, tf, False), "Binance Spot", False
+        except Exception:
+            if code == "PAXGUSDT":
+                return fetch_coingecko_paxg_series(), "CoinGecko PAXG/USD", True
+            raise
+    if td_key and code in ("EURUSD", "GBPUSD"):
         try:
             return fetch_twelvedata(f"{code[:3]}/{code[3:]}", tf, td_key), f"Twelve Data {code}", False
         except Exception:
             pass
-    return fetch_stooq(code), "Stooq Daily (Delayed)", True
+    return fetch_fx_spot(code), "Open ER-API Spot", True
 
 
 def render_top_live_stream_ticker(label: str, src: str, price: float, prev_price: float, dec: int, stream_on: bool, ws_symbol: str | None):
@@ -310,7 +363,6 @@ def render_top_live_stream_ticker(label: str, src: str, price: float, prev_price
                 elPrice.textContent = v.toFixed(dec);
               }}
             }};
-            ws.onerror = () => {{ if (elStatus) elStatus.textContent = "POLL"; }};
           }} catch (e) {{}}
         }})();
         </script>
@@ -337,7 +389,7 @@ def render_top_live_stream_ticker(label: str, src: str, price: float, prev_price
     components.html(html, height=74)
 
 
-@st.cache_data(ttl=15)
+@st.cache_data(ttl=20)
 def cached_ai_analysis(cache_key: str, api_key: str, prompt: str) -> dict:
     client = genai.Client(api_key=api_key)
     cfg = types.GenerateContentConfig(response_mime_type="application/json", response_schema=TradeSignal)
@@ -359,7 +411,7 @@ with tab_live:
     selected = c1.selectbox("Pair", list(MARKET_ASSETS.keys()), index=0)
     tf = c2.selectbox("TF", TIMEFRAMES, index=2)
     offset = c3.number_input("MT5 Offset", step=0.5, format="%.2f", key="mt5_offset")
-    stream = c4.toggle("Stream (5s)", value=True)
+    stream = c4.toggle("Stream (6s)", value=False)
 
     kind, code = MARKET_ASSETS[selected]
     try:
@@ -377,20 +429,15 @@ with tab_live:
     last_time = str(df.iloc[-1]["time"])
     dec = price_decimals(last_close)
 
-    ws_symbol = None
-    if kind == "crypto":
-        ws_symbol = code
-    elif is_fallback and kind == "mt5_gold":
-        ws_symbol = "PAXGUSDT"
-
+    ws_symbol = code if kind == "crypto" else None
     render_top_live_stream_ticker(selected, f"{src} · {last_time}", last_close, prev_close, dec, stream, ws_symbol)
 
-    b_col1, b_col2 = st.columns([1, 4])
-    if b_col1.button("Force Fresh Tick"):
+    b1, b2 = st.columns([1, 4])
+    if b1.button("Force Fresh Tick"):
         st.cache_data.clear()
         st.rerun()
     if is_fallback:
-        b_col2.caption("⚠️ `TWELVEDATA_API_KEY` نہ ہونے یا لمٹ پر گولڈ `PAXG/USDT` پراکسی پر چل رہا ہے۔")
+        b2.caption("⚠️ سرور پر براہِ راست بروکر/Binance نہ ملنے پر متبادل فیڈ چل رہی ہے؛ MT5 Offset سے برابر کر لیں۔")
 
     signal_obj = None
     was_adjusted = False
@@ -408,7 +455,7 @@ with tab_live:
             sig = TradeSignal.model_validate(cached_ai_analysis(cache_key, api_key, prompt))
             signal_obj, was_adjusted = align_signal_to_live_price(sig, last_close, max_drift_pct=0.5)
         except Exception as e:
-            st.warning(f"AI فی الحال دستیاب نہیں ({e})؛ لائیو چارٹ چل رہا ہے۔")
+            st.warning(f"AI فی الحال دستیاب نہیں ({e})؛ چارٹ چل رہا ہے۔")
 
     col_chart, col_cards = st.columns([1.25, 1])
     with col_chart:
@@ -490,10 +537,10 @@ with tab_live:
             if was_adjusted:
                 st.caption("🔄 رینج لائیو قیمت کے مطابق Sync کر دی گئی ہے۔")
         else:
-            st.info("لائیو چارٹ چل رہا ہے؛ AI سگنل کے لیے درست `GEMINI_API_KEY` چیک کریں۔")
+            st.info("چارٹ چل رہا ہے؛ AI سگنل کے لیے درست `GEMINI_API_KEY` چیک کریں۔")
 
     if stream:
-        time.sleep(5)
+        time.sleep(6)
         st.rerun()
 
 with tab_upload:
