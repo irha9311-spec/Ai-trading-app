@@ -11,7 +11,7 @@ from google import genai
 from google.genai import errors, types
 from pydantic import BaseModel
 
-st.set_page_config(page_title="Chart AI Scan — Live", layout="wide")
+st.set_page_config(page_title="Live SMC Chart Analyzer", layout="wide")
 
 st.markdown(
     """
@@ -24,30 +24,36 @@ st.markdown(
         touch-action: pan-x pan-y pinch-zoom !important;
         overscroll-behavior: contain !important;
     }
-    .scan-card {
+    .box-card {
         background: rgba(10, 22, 22, 0.92);
-        border: 1px solid rgba(45, 212, 191, 0.22);
+        border: 1px solid rgba(45, 212, 191, 0.24);
         border-radius: 16px;
-        padding: 14px 16px;
+        padding: 13px 16px;
         margin-bottom: 10px;
     }
-    .card-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
-    .card-label { font-size: 14px; font-weight: 700; color: #f0fdfa; }
-    .card-sub { font-size: 12px; color: #94a3b8; }
-    .card-val-green { font-size: 17px; font-weight: 800; color: #34d399; font-family: monospace; }
-    .card-val-red { font-size: 17px; font-weight: 800; color: #f87171; font-family: monospace; }
-    .card-val-cyan { font-size: 17px; font-weight: 800; color: #2dd4bf; font-family: monospace; }
-    .sl-card {
-        background: rgba(69, 10, 10, 0.6);
-        border: 1px solid rgba(248, 113, 113, 0.5);
+    .sl-box {
+        background: rgba(69, 10, 10, 0.62);
+        border: 1px solid rgba(248, 113, 113, 0.55);
         border-radius: 16px;
-        padding: 14px 16px;
-        margin-top: 8px;
+        padding: 13px 16px;
+        margin-bottom: 10px;
     }
-    .hero-dir-up { font-size: 36px; font-weight: 900; color: #22c55e; line-height: 1.05; }
-    .hero-dir-down { font-size: 36px; font-weight: 900; color: #ef4444; line-height: 1.05; }
-    .hero-dir-wait { font-size: 36px; font-weight: 900; color: #facc15; line-height: 1.05; }
-    .hero-conf { font-size: 32px; font-weight: 800; color: #f8fafc; line-height: 1.05; text-align: right; }
+    .tp-box {
+        background: rgba(6, 52, 36, 0.55);
+        border: 1px solid rgba(52, 211, 153, 0.45);
+        border-radius: 16px;
+        padding: 13px 16px;
+        margin-bottom: 10px;
+    }
+    .row-flex { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .lbl-main { font-size: 14px; font-weight: 800; color: #f0fdfa; }
+    .lbl-sub { font-size: 12px; color: #94a3b8; }
+    .val-cyan { font-size: 18px; font-weight: 900; color: #2dd4bf; font-family: monospace; }
+    .val-red { font-size: 18px; font-weight: 900; color: #f87171; font-family: monospace; }
+    .val-green { font-size: 18px; font-weight: 900; color: #34d399; font-family: monospace; }
+    .badge-buy { color: #22c55e; font-size: 26px; font-weight: 900; }
+    .badge-sell { color: #ef4444; font-size: 26px; font-weight: 900; }
+    .badge-wait { color: #facc15; font-size: 26px; font-weight: 900; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -68,6 +74,7 @@ class TradeSignal(BaseModel):
     liquidity_zone: str
     fvg_zone: str
     order_block: str
+    candle_reading: str
     reason: str
 
 
@@ -216,6 +223,58 @@ def enrich_df(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def detect_smc_engine(df: pd.DataFrame) -> dict:
+    out = {
+        "structure": "Range / Sideways",
+        "fvgs": [],
+        "order_blocks": [],
+        "sweeps": [],
+        "candle_summary": "Neutral candles",
+    }
+    if len(df) < 8:
+        return out
+    recent = df.tail(80).reset_index(drop=True)
+    n = len(recent)
+    for i in range(2, n):
+        p2h, p2l = float(recent.loc[i - 2, "high"]), float(recent.loc[i - 2, "low"])
+        ch, cl = float(recent.loc[i, "high"]), float(recent.loc[i, "low"])
+        if cl > p2h:
+            out["fvgs"].append({"type": "Bullish FVG", "x0": i - 1, "x1": n - 1, "bottom": p2h, "top": cl})
+        elif ch < p2l:
+            out["fvgs"].append({"type": "Bearish FVG", "x0": i - 1, "x1": n - 1, "bottom": ch, "top": p2l})
+
+    bodies = (recent["close"] - recent["open"]).abs()
+    avg_body = float(bodies.tail(20).mean()) or 1e-9
+    for i in range(1, n - 1):
+        po, pc = float(recent.loc[i, "open"]), float(recent.loc[i, "close"])
+        no, nc = float(recent.loc[i + 1, "open"]), float(recent.loc[i + 1, "close"])
+        imp = abs(nc - no)
+        if nc > no and imp > avg_body * 1.5 and pc < po:
+            out["order_blocks"].append({"type": "Bullish OB", "x0": i, "x1": n - 1, "bottom": float(recent.loc[i, "low"]), "top": float(recent.loc[i, "high"])})
+        elif nc < no and imp > avg_body * 1.5 and pc > po:
+            out["order_blocks"].append({"type": "Bearish OB", "x0": i, "x1": n - 1, "bottom": float(recent.loc[i, "low"]), "top": float(recent.loc[i, "high"])})
+
+    last_c = recent.iloc[-1]
+    body_last = abs(float(last_c["close"]) - float(last_c["open"]))
+    upper_wick = float(last_c["high"]) - max(float(last_c["open"]), float(last_c["close"]))
+    lower_wick = min(float(last_c["open"]), float(last_c["close"])) - float(last_c["low"])
+    if lower_wick > body_last * 1.8:
+        out["candle_summary"] = "Bullish Rejection Wick (Demand)"
+    elif upper_wick > body_last * 1.8:
+        out["candle_summary"] = "Bearish Rejection Wick (Supply)"
+    else:
+        out["candle_summary"] = "Bullish Momentum" if float(last_c["close"]) >= float(last_c["open"]) else "Bearish Momentum"
+
+    if float(recent.iloc[-1]["close"]) > float(recent.iloc[-15]["high"]):
+        out["structure"] = "Bullish BOS"
+    elif float(recent.iloc[-1]["close"]) < float(recent.iloc[-15]["low"]):
+        out["structure"] = "Bearish BOS"
+
+    out["fvgs"] = out["fvgs"][-3:]
+    out["order_blocks"] = out["order_blocks"][-3:]
+    return out
+
+
 @st.cache_data(ttl=5)
 def fetch_twelvedata(symbol: str, interval: str, api_key: str) -> pd.DataFrame:
     td_map = {"1m": "1min", "5m": "5min", "15m": "15min", "1h": "1h", "4h": "4h", "1d": "1day"}
@@ -294,17 +353,9 @@ def fetch_fx_spot(code: str) -> pd.DataFrame:
     r = requests.get("https://open.er-api.com/v6/latest/USD", timeout=8)
     r.raise_for_status()
     rates = r.json().get("rates") or {}
-    if code == "EURUSD":
-        rate = 1.0 / float(rates["EUR"])
-    elif code == "GBPUSD":
-        rate = 1.0 / float(rates["GBP"])
-    else:
-        rate = float(rates[code])
+    rate = (1.0 / float(rates["EUR"])) if code == "EURUSD" else ((1.0 / float(rates["GBP"])) if code == "GBPUSD" else float(rates[code]))
     now = pd.Timestamp.utcnow().tz_localize(None)
-    rows = []
-    for i in range(30):
-        t = now - pd.Timedelta(minutes=(29 - i) * 15)
-        rows.append({"time": t, "open": rate, "high": rate, "low": rate, "close": rate, "volume": 0.0})
+    rows = [{"time": now - pd.Timedelta(minutes=(29 - i) * 15), "open": rate, "high": rate, "low": rate, "close": rate, "volume": 0.0} for i in range(30)]
     return enrich_df(pd.DataFrame(rows))
 
 
@@ -340,27 +391,27 @@ def fetch_market_data(kind: str, code: str, tf: str):
     return fetch_fx_spot(code), "Open ER-API Spot", True
 
 
-def render_top_live_stream_ticker(label: str, src: str, price: float, prev_price: float, dec: int, stream_on: bool, ws_symbol: str | None):
+def render_top_live_price(label: str, src: str, price: float, prev_price: float, dec: int, stream_on: bool, ws_symbol: str | None):
     delta = price - prev_price
     color = "#34d399" if delta >= 0 else "#f87171"
     arrow = "▲" if delta >= 0 else "▼"
     ws_js = ""
     if stream_on and ws_symbol:
+        offset = float(st.session_state.get("mt5_offset", 0.0))
         ws_js = f"""
         <script>
         (function() {{
-          const elPrice = document.getElementById("ws-price");
-          const elStatus = document.getElementById("ws-status");
-          const offset = {float(st.session_state.get("mt5_offset", 0.0))};
+          const elPrice = document.getElementById("top-live-price");
+          const elTag = document.getElementById("top-live-tag");
+          const offset = {offset};
           const dec = {dec};
           try {{
             const ws = new WebSocket("wss://stream.binance.com:9443/ws/{ws_symbol.lower()}@miniTicker");
-            ws.onopen = () => {{ if (elStatus) elStatus.textContent = "WS LIVE"; }};
+            ws.onopen = () => {{ if (elTag) elTag.textContent = "LIVE WS"; }};
             ws.onmessage = (ev) => {{
               const d = JSON.parse(ev.data);
               if (d && d.c && elPrice) {{
-                const v = parseFloat(d.c) + offset;
-                elPrice.textContent = v.toFixed(dec);
+                elPrice.textContent = (parseFloat(d.c) + offset).toFixed(dec);
               }}
             }};
           }} catch (e) {{}}
@@ -369,27 +420,26 @@ def render_top_live_stream_ticker(label: str, src: str, price: float, prev_price
         """
     html = f"""
     <div style="display:flex;justify-content:space-between;align-items:center;
-                background:rgba(12,31,29,0.92);border:1px solid rgba(45,212,191,0.35);
-                border-radius:16px;padding:12px 18px;margin-bottom:10px;font-family:monospace;">
+                background:rgba(12,31,29,0.95);border:1px solid rgba(45,212,191,0.45);
+                border-radius:16px;padding:14px 20px;margin-bottom:12px;font-family:monospace;">
       <div>
-        <span style="background:rgba(16,185,129,0.18);color:#6ee7b7;border:1px solid rgba(52,211,153,0.5);
-                     padding:2px 9px;border-radius:999px;font-size:11px;font-weight:800;" id="ws-status">
-          {"LIVE" if stream_on else "PAUSED"}
-        </span>
-        <span style="color:#ecfdf5;font-weight:800;font-size:15px;margin-left:8px;">{label}</span>
+        <span id="top-live-tag" style="background:rgba(16,185,129,0.2);color:#6ee7b7;
+              border:1px solid rgba(52,211,153,0.6);padding:3px 10px;border-radius:999px;
+              font-size:12px;font-weight:900;">{"LIVE" if stream_on else "PAUSED"}</span>
+        <span style="color:#ecfdf5;font-weight:900;font-size:16px;margin-left:10px;">{label}</span>
         <span style="color:#94a3b8;font-size:12px;margin-left:8px;">{src}</span>
       </div>
       <div style="text-align:right;">
-        <span id="ws-price" style="color:{color};font-size:24px;font-weight:900;">{price:.{dec}f}</span>
-        <span style="color:{color};font-size:13px;margin-left:6px;">{arrow} {delta:+.{dec}f}</span>
+        <span id="top-live-price" style="color:{color};font-size:28px;font-weight:900;">{price:.{dec}f}</span>
+        <span style="color:{color};font-size:14px;margin-left:6px;">{arrow} {delta:+.{dec}f}</span>
       </div>
     </div>
     {ws_js}
     """
-    components.html(html, height=74)
+    components.html(html, height=82)
 
 
-@st.cache_data(ttl=20)
+@st.cache_data(ttl=15)
 def cached_ai_analysis(cache_key: str, api_key: str, prompt: str) -> dict:
     client = genai.Client(api_key=api_key)
     cfg = types.GenerateContentConfig(response_mime_type="application/json", response_schema=TradeSignal)
@@ -400,20 +450,80 @@ def cached_ai_analysis(cache_key: str, api_key: str, prompt: str) -> dict:
     return sig.model_dump()
 
 
+def render_signal_stack(signal_obj: TradeSignal, last_close: float, kind: str, code: str, was_adjusted: bool):
+    entry_v = parse_price(signal_obj.entry_price) or last_close
+    sl_v = parse_price(signal_obj.stop_loss)
+    tp1_v, tp2_v, tp3_v = compute_three_tps(signal_obj, last_close)
+    pip_size = get_pip_size(kind, code, last_close)
+
+    dec_cls = "badge-buy" if signal_obj.decision == "BUY" else ("badge-sell" if signal_obj.decision == "SELL" else "badge-wait")
+    action_txt = "BUY (LONG)" if signal_obj.decision == "BUY" else ("SELL (SHORT)" if signal_obj.decision == "SELL" else "WAIT")
+
+    st.markdown(
+        f"""
+        <div class="box-card">
+          <div class="row-flex">
+            <div><div class="lbl-sub">Entry Point</div><div class="{dec_cls}">{action_txt}</div></div>
+            <div style="text-align:right;"><div class="val-cyan">{format_price(entry_v)}</div><div class="lbl-sub">Conf {max(1, min(99, int(signal_obj.confidence_pct)))}% · {signal_obj.risk_reward}</div></div>
+          </div>
+        </div>
+        <div class="sl-box">
+          <div class="row-flex">
+            <div><div class="lbl-main">SL (Stop Loss)</div><div class="lbl-sub">{price_to_pips(entry_v, sl_v, pip_size):.1f} pips risk</div></div>
+            <div class="val-red">{format_price(sl_v)}</div>
+          </div>
+        </div>
+        <div class="tp-box">
+          <div class="lbl-main" style="margin-bottom:8px;">TP Target (3 برابر اہداف)</div>
+          <div class="row-flex"><span class="lbl-sub">TP1 (1/3 · {price_to_pips(entry_v, tp1_v, pip_size):.1f}p)</span><span class="val-green">{format_price(tp1_v)}</span></div>
+          <hr style="border-color:rgba(255,255,255,0.08);margin:6px 0;">
+          <div class="row-flex"><span class="lbl-sub">TP2 (2/3 · {price_to_pips(entry_v, tp2_v, pip_size):.1f}p)</span><span class="val-green">{format_price(tp2_v)}</span></div>
+          <hr style="border-color:rgba(255,255,255,0.08);margin:6px 0;">
+          <div class="row-flex"><span class="lbl-main">TP3 Final (3/3 · {price_to_pips(entry_v, tp3_v, pip_size):.1f}p)</span><span class="val-green">{format_price(tp3_v)}</span></div>
+        </div>
+        <div class="box-card">
+          <div class="lbl-sub"><b>SMC:</b> {signal_obj.market_structure}</div>
+          <div class="lbl-sub"><b>FVG:</b> {signal_obj.fvg_zone}</div>
+          <div class="lbl-sub"><b>Order Block:</b> {signal_obj.order_block}</div>
+          <div class="lbl-sub"><b>Liquidity:</b> {signal_obj.liquidity_zone}</div>
+          <div class="lbl-sub"><b>Candles:</b> {signal_obj.candle_reading}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    if was_adjusted:
+        st.caption("🔄 رینج لائیو قیمت کے مطابق Sync کر دی گئی ہے۔")
+    st.caption(signal_obj.reason)
+
+
 api_key = st.secrets.get("GEMINI_API_KEY")
 client = genai.Client(api_key=api_key) if api_key else None
 st.session_state.setdefault("mt5_offset", 0.0)
+st.session_state.setdefault("tf_value", "15m")
 
-tab_live, tab_upload = st.tabs(["📡 Live Stream Scan", "📷 Upload Chart"])
+# 1) سب سے اوپر لائیو قیمت کا ٹکر
+kind, code = MARKET_ASSETS["XAUUSD+ (MT5 Gold)"]
+selected = "XAUUSD+ (MT5 Gold)"
+tf = st.session_state["tf_value"]
+try:
+    df_top, src_top, fb_top = fetch_market_data(kind, code, tf)
+    p_top = float(df_top.iloc[-1]["close"]) + float(st.session_state["mt5_offset"])
+    prev_top = (float(df_top.iloc[-2]["close"]) + float(st.session_state["mt5_offset"])) if len(df_top) > 1 else p_top
+    render_top_live_price(selected, src_top, p_top, prev_top, price_decimals(p_top), False, None)
+except Exception:
+    pass
+
+tab_live, tab_photo = st.tabs(["📡 Live SMC Analysis", "📷 Photo SMC Analysis"])
 
 with tab_live:
     c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
     selected = c1.selectbox("Pair", list(MARKET_ASSETS.keys()), index=0)
-    tf = c2.selectbox("TF", TIMEFRAMES, index=2)
     offset = c3.number_input("MT5 Offset", step=0.5, format="%.2f", key="mt5_offset")
-    stream = c4.toggle("Stream (6s)", value=False)
+    auto_sec = c4.selectbox("Auto Re-Analyze", [15, 20, 25, 30], index=1)
+    auto_on = c2.toggle("Auto Loop", value=False)
 
     kind, code = MARKET_ASSETS[selected]
+    tf = st.session_state["tf_value"]
     try:
         df, src, is_fallback = fetch_market_data(kind, code, tf)
     except Exception as e:
@@ -425,19 +535,9 @@ with tab_live:
         df[col] = df[col] + float(offset)
 
     last_close = float(df.iloc[-1]["close"])
-    prev_close = float(df.iloc[-2]["close"]) if len(df) > 1 else last_close
     last_time = str(df.iloc[-1]["time"])
     dec = price_decimals(last_close)
-
-    ws_symbol = code if kind == "crypto" else None
-    render_top_live_stream_ticker(selected, f"{src} · {last_time}", last_close, prev_close, dec, stream, ws_symbol)
-
-    b1, b2 = st.columns([1, 4])
-    if b1.button("Force Fresh Tick"):
-        st.cache_data.clear()
-        st.rerun()
-    if is_fallback:
-        b2.caption("⚠️ سرور پر براہِ راست بروکر/Binance نہ ملنے پر متبادل فیڈ چل رہی ہے؛ MT5 Offset سے برابر کر لیں۔")
+    smc = detect_smc_engine(df)
 
     signal_obj = None
     was_adjusted = False
@@ -446,18 +546,18 @@ with tab_live:
         cache_key = f"{kind}:{code}:{src}:{tf}:{last_time}:{price_bucket}"
         rows = df.tail(20)[["time", "open", "high", "low", "close", "rsi_14"]].assign(time=lambda x: x["time"].astype(str)).to_dict(orient="records")
         prompt = (
-            f"Analyze {selected} ({tf}, {src}). LIVE PRICE: {last_close:.{dec}f}. "
-            f"entry_price MUST be within ±0.5% of {last_close:.{dec}f}. "
+            f"Full SMC & candle analysis for {selected} ({tf}, {src}). LIVE: {last_close:.{dec}f}. "
+            f"Engine SMC: {smc}. entry_price MUST be within ±0.5% of {last_close:.{dec}f}. "
             f"Return BUY/SELL/WAIT, confidence_pct, entry_price, stop_loss, tp1, tp2, tp3, take_profit, "
-            f"risk_reward, market_structure, liquidity_zone, fvg_zone, order_block, and short Urdu reason. Data: {rows}"
+            f"risk_reward, market_structure, liquidity_zone, fvg_zone, order_block, candle_reading, and short Urdu reason. Data: {rows}"
         )
         try:
             sig = TradeSignal.model_validate(cached_ai_analysis(cache_key, api_key, prompt))
             signal_obj, was_adjusted = align_signal_to_live_price(sig, last_close, max_drift_pct=0.5)
         except Exception as e:
-            st.warning(f"AI فی الحال دستیاب نہیں ({e})؛ چارٹ چل رہا ہے۔")
+            st.warning(f"AI سگنل فی الحال نہیں آیا ({e})؛ SMC چارٹ موجود ہے۔")
 
-    col_chart, col_cards = st.columns([1.25, 1])
+    col_chart, col_stack = st.columns([1.3, 1])
     with col_chart:
         view_df = df.tail(45).reset_index(drop=True)
         n = len(view_df)
@@ -472,6 +572,14 @@ with tab_live:
                 )
             ]
         )
+        for fvg in smc["fvgs"]:
+            x0 = max(0, fvg["x0"] - (len(df.tail(80)) - n))
+            fig.add_shape(type="rect", x0=x0, x1=n - 1, y0=fvg["bottom"], y1=fvg["top"],
+                          fillcolor="rgba(45,212,191,0.14)" if "Bullish" in fvg["type"] else "rgba(239,68,68,0.14)", line=dict(width=0))
+        for ob in smc["order_blocks"]:
+            x0 = max(0, ob["x0"] - (len(df.tail(80)) - n))
+            fig.add_shape(type="rect", x0=x0, x1=n - 1, y0=ob["bottom"], y1=ob["top"],
+                          fillcolor="rgba(56,189,248,0.10)", line=dict(width=1, dash="dot", color="#38bdf8"))
         if signal_obj is not None:
             entry_v = parse_price(signal_obj.entry_price)
             sl_v = parse_price(signal_obj.stop_loss)
@@ -487,14 +595,11 @@ with tab_live:
                 if val is not None:
                     fig.add_hline(y=val, line_dash="dash", line_width=1.2, line_color=col,
                                   annotation_text=f"{lbl} {val:.{dec}f}", annotation_position="top left")
-        p_col = "#22c55e" if last_close >= float(view_df.iloc[-1]["open"]) else "#ef4444"
         fig.add_hline(y=last_close, line_dash="dot", line_width=1.2, line_color="#2dd4bf")
-        fig.add_annotation(x=n - 1, y=last_close, xref="x", yref="y", text=f"{last_close:.{dec}f}",
-                           xanchor="left", xshift=6, showarrow=False, bgcolor=p_col, font=dict(color="#fff", size=11), borderpad=3)
         tick_step = max(1, n // 4)
         fig.update_layout(
-            uirevision=f"{kind}:{code}:{tf}", xaxis_rangeslider_visible=False, dragmode="zoom", height=400,
-            paper_bgcolor="#071212", plot_bgcolor="#071212", margin=dict(l=4, r=85, t=10, b=28), showlegend=False,
+            uirevision=f"{kind}:{code}:{tf}", xaxis_rangeslider_visible=False, dragmode="zoom", height=420,
+            paper_bgcolor="#071212", plot_bgcolor="#071212", margin=dict(l=4, r=80, t=10, b=28), showlegend=False,
         )
         fig.update_xaxes(tickmode="array", tickvals=x_idx[::tick_step], ticktext=[x_labels[i] for i in x_idx[::tick_step]],
                          gridcolor="rgba(45,212,191,0.08)", tickfont=dict(color="#94a3b8", size=10), fixedrange=False)
@@ -502,62 +607,42 @@ with tab_live:
                          tickfont=dict(color="#e2e8f0", size=10), fixedrange=False)
         plotly_chart_compat(fig, config={"displayModeBar": False, "scrollZoom": True})
 
-    with col_cards:
+    with col_stack:
         if signal_obj is not None:
-            entry_v = parse_price(signal_obj.entry_price) or last_close
-            sl_v = parse_price(signal_obj.stop_loss)
-            tp1_v, tp2_v, tp3_v = compute_three_tps(signal_obj, last_close)
-            pip_size = get_pip_size(kind, code, last_close)
-            dir_cls = "hero-dir-up" if signal_obj.decision == "BUY" else ("hero-dir-down" if signal_obj.decision == "SELL" else "hero-dir-wait")
-            dir_txt = "UP ▲" if signal_obj.decision == "BUY" else ("DOWN ▼" if signal_obj.decision == "SELL" else "WAIT ◆")
-            st.markdown(
-                f"""
-                <div class="scan-card"><div class="card-row">
-                    <div class="{dir_cls}">{dir_txt}</div>
-                    <div class="hero-conf">{max(1, min(99, int(signal_obj.confidence_pct)))}%<div class="card-sub" style="text-align:right;">Confidence</div></div>
-                </div></div>
-                <div class="scan-card"><div class="card-row">
-                    <div><div class="card-label">Entry Point</div><div class="card-sub">Live synced</div></div>
-                    <div class="card-val-cyan">{format_price(entry_v)}</div>
-                </div></div>
-                <div class="scan-card">
-                    <div class="card-row"><div><div class="card-label">TP1 (1/3)</div><div class="card-sub">{price_to_pips(entry_v, tp1_v, pip_size):.1f} pips</div></div><div class="card-val-green">{format_price(tp1_v)}</div></div>
-                    <hr style="border-color:rgba(255,255,255,0.07);margin:8px 0;">
-                    <div class="card-row"><div><div class="card-label">TP2 (2/3)</div><div class="card-sub">{price_to_pips(entry_v, tp2_v, pip_size):.1f} pips</div></div><div class="card-val-green">{format_price(tp2_v)}</div></div>
-                    <hr style="border-color:rgba(255,255,255,0.07);margin:8px 0;">
-                    <div class="card-row"><div><div class="card-label">TP3 Final (3/3)</div><div class="card-sub">{price_to_pips(entry_v, tp3_v, pip_size):.1f} pips · {signal_obj.risk_reward}</div></div><div class="card-val-green">{format_price(tp3_v)}</div></div>
-                </div>
-                <div class="sl-card"><div class="card-row">
-                    <div><div class="card-label">SL (1 Stop Loss)</div><div class="card-sub">{price_to_pips(entry_v, sl_v, pip_size):.1f} pips</div></div>
-                    <div class="card-val-red">{format_price(sl_v)}</div>
-                </div></div>
-                """,
-                unsafe_allow_html=True,
-            )
-            if was_adjusted:
-                st.caption("🔄 رینج لائیو قیمت کے مطابق Sync کر دی گئی ہے۔")
+            render_signal_stack(signal_obj, last_close, kind, code, was_adjusted)
         else:
-            st.info("چارٹ چل رہا ہے؛ AI سگنل کے لیے درست `GEMINI_API_KEY` چیک کریں۔")
+            st.info(f"Structure: {smc['structure']} | {smc['candle_summary']}")
 
-    if stream:
-        time.sleep(6)
+    # نیچے ٹائم فریم کی سیٹنگ
+    st.markdown("#### Timeframe Setting")
+    tf_cols = st.columns(len(TIMEFRAMES))
+    for idx, t_item in enumerate(TIMEFRAMES):
+        if tf_cols[idx].button(t_item, key=f"tf_btn_{t_item}", type="primary" if st.session_state["tf_value"] == t_item else "secondary"):
+            st.session_state["tf_value"] = t_item
+            st.cache_data.clear()
+            st.rerun()
+
+    if auto_on:
+        time.sleep(int(auto_sec))
+        st.cache_data.clear()
         st.rerun()
 
-with tab_upload:
+with tab_photo:
     mode = st.radio("سورس", ["Gallery", "Camera"], horizontal=True)
-    uploaded = st.camera_input("تصویر لیں") if mode == "Camera" else st.file_uploader("چارٹ اپلوڈ کریں", type=["png", "jpg", "jpeg", "webp"])
+    uploaded = st.camera_input("تصویر لیں") if mode == "Camera" else st.file_uploader("چارٹ کی تصویر اپلوڈ کریں", type=["png", "jpg", "jpeg", "webp"])
     if uploaded is not None:
-        image_compat(uploaded, caption="MT5 Chart")
-        if st.button("Scan Chart", type="primary") and client:
+        image_compat(uploaded, caption="Chart Photo")
+        if st.button("Analyze Photo", type="primary") and client:
             cfg = types.GenerateContentConfig(response_mime_type="application/json", response_schema=TradeSignal)
             resp = generate_with_fallback(
                 client,
                 contents=[
                     types.Part.from_bytes(data=uploaded.getvalue(), mime_type=uploaded.type or "image/png"),
-                    "Analyze this MT5 chart with SMC and return BUY/SELL/WAIT, confidence_pct, entry_price, stop_loss, tp1, tp2, tp3, take_profit, risk_reward, market_structure, liquidity_zone, fvg_zone, order_block, and short Urdu reason.",
+                    "Analyze this chart using SMC, FVG, Order Block, liquidity, and candles. Return BUY/SELL/WAIT, confidence_pct, entry_price, stop_loss, tp1, tp2, tp3, take_profit, risk_reward, market_structure, liquidity_zone, fvg_zone, order_block, candle_reading, and short Urdu reason.",
                 ],
                 config=cfg,
             )
             sig = resp.parsed or (TradeSignal.model_validate_json(resp.text) if resp.text else None)
             if sig:
-                st.json(sig.model_dump())
+                ref_p = parse_price(sig.entry_price) or 0.0
+                render_signal_stack(sig, ref_p, "mt5_gold", "XAU/USD", False)
